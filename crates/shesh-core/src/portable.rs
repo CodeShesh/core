@@ -1,3 +1,4 @@
+use crate::client::ClientKind;
 use crate::vault::Credential;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -158,10 +159,10 @@ struct JsonExport {
     credentials: Vec<JsonCredential>,
 }
 
-pub fn export_json(creds: &[&Credential]) -> String {
+pub fn export_json(client: ClientKind, creds: &[&Credential]) -> String {
     let export = JsonExport {
         version: 1,
-        app: "code-shesh-desktop",
+        app: client.export_app(),
         credentials: creds
             .iter()
             .map(|c| JsonCredential {
@@ -1368,7 +1369,7 @@ mod tests {
         ];
         let refs: Vec<&Credential> = creds.iter().collect();
 
-        let json = export_json(&refs);
+        let json = export_json(ClientKind::Desktop, &refs);
         let parsed = parse_json(&json);
 
         assert_eq!(parsed.len(), creds.len());
@@ -1379,6 +1380,18 @@ mod tests {
         ];
         let got: Vec<_> = parsed.iter().map(item_ident).collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn the_json_export_names_the_app_that_wrote_it() {
+        for (client, app) in [
+            (ClientKind::Desktop, "code-shesh-desktop"),
+            (ClientKind::Android, "code-shesh-android"),
+        ] {
+            let json: serde_json::Value = serde_json::from_str(&export_json(client, &[])).unwrap();
+            assert_eq!(json["app"], app);
+            assert_eq!(json["version"], 1);
+        }
     }
 
     #[test]
@@ -1838,7 +1851,11 @@ mod tests {
             (None, None, None),
         ];
 
-        for content in [export_json(&refs), export_csv(&refs), export_uris(&refs)] {
+        for content in [
+            export_json(ClientKind::Desktop, &refs),
+            export_csv(&refs),
+            export_uris(&refs),
+        ] {
             let items = parse_import(&content);
             assert_eq!(items.len(), 3, "{content}");
             assert_eq!(
@@ -1917,7 +1934,10 @@ mod tests {
         let creds = reference_creds();
         let refs: Vec<&Credential> = creds.iter().collect();
         vec![
-            ("shesh-app-export.json", export_json(&refs)),
+            (
+                "shesh-app-export.json",
+                export_json(ClientKind::Desktop, &refs),
+            ),
             ("shesh-app-export.csv", export_csv(&refs)),
             ("shesh-app-export.txt", format!("{}\n", export_uris(&refs))),
         ]
@@ -2091,7 +2111,11 @@ mod tests {
             .map(|c| (c.label.clone(), c.account.clone(), c.secret_base32.clone()))
             .collect();
 
-        for content in [export_json(&refs), export_csv(&refs), export_uris(&refs)] {
+        for content in [
+            export_json(ClientKind::Desktop, &refs),
+            export_csv(&refs),
+            export_uris(&refs),
+        ] {
             let got: Vec<_> = parse_import(&content).iter().map(item_ident).collect();
             assert_eq!(got, expected, "round trip lost data for:\n{content}");
         }

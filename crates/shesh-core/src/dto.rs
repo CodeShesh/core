@@ -1,0 +1,206 @@
+use serde::{Deserialize, Serialize};
+
+use crate::vault::Credential;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusDto {
+    pub exists: bool,
+    pub unlocked: bool,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CredentialDto {
+    pub id: String,
+    pub label: String,
+    pub account: Option<String>,
+    pub algorithm: String,
+    pub digits: u32,
+    pub period: u64,
+    pub folder_ids: Vec<String>,
+    pub logo: Option<String>,
+    pub server_id: Option<String>,
+    pub is_shared: bool,
+    pub shared_by: Option<String>,
+    pub collection_ids: Vec<String>,
+}
+
+impl CredentialDto {
+    pub(crate) fn from_cred(c: &Credential) -> Self {
+        CredentialDto {
+            id: c.id.to_string(),
+            label: c.label.clone(),
+            account: c.account.clone(),
+            algorithm: c.algorithm.clone(),
+            digits: c.digits,
+            period: c.period,
+            folder_ids: c.folder_ids.iter().map(|id| id.to_string()).collect(),
+            logo: c.logo.clone(),
+            server_id: c.server_id.clone(),
+            is_shared: c.is_shared,
+            shared_by: c.shared_by.clone(),
+            collection_ids: c.collection_ids.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FolderDto {
+    pub id: String,
+    pub name: String,
+    pub position: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CollectionDto {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataDto {
+    pub credentials: Vec<CredentialDto>,
+    pub folders: Vec<FolderDto>,
+    pub collections: Vec<CollectionDto>,
+    pub organization_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CodeDto {
+    pub id: String,
+    pub code: String,
+    pub next_code: String,
+    pub seconds_remaining: u64,
+    pub period: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct CredentialInput {
+    pub label: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    pub secret_base32: String,
+    #[serde(default)]
+    pub algorithm: Option<String>,
+    #[serde(default)]
+    pub digits: Option<u32>,
+    #[serde(default)]
+    pub period: Option<u64>,
+    #[serde(default)]
+    pub folder_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub logo: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct CredentialPatch {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub secret_base32: Option<String>,
+    #[serde(default)]
+    pub algorithm: Option<String>,
+    #[serde(default)]
+    pub digits: Option<u32>,
+    #[serde(default)]
+    pub period: Option<u64>,
+    #[serde(default)]
+    pub folder_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub logo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportItemDto {
+    pub label: String,
+    pub account: Option<String>,
+    pub secret_base32: String,
+    pub logo: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub algorithm: Option<String>,
+    #[serde(default)]
+    pub digits: Option<u32>,
+    #[serde(default)]
+    pub period: Option<u64>,
+}
+
+impl From<crate::portable::ImportItem> for ImportItemDto {
+    fn from(i: crate::portable::ImportItem) -> Self {
+        ImportItemDto {
+            label: i.label,
+            account: i.account,
+            secret_base32: i.secret_base32,
+            logo: i.logo,
+            tags: i.tags,
+            algorithm: i.algorithm,
+            digits: i.digits,
+            period: i.period,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportResultDto {
+    pub imported: u32,
+    pub skipped: u32,
+    pub folders_created: u32,
+    pub limit_skipped: u32,
+    pub limit_max: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportDto {
+    pub content: Vec<u8>,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PolicyStatusDto {
+    pub locked: bool,
+    pub managed: bool,
+    pub org_name: String,
+    pub policy_version: i64,
+    pub fail_closed: bool,
+    pub require_account_link: bool,
+    pub require_passcode: bool,
+    pub forbid_export: bool,
+    pub max_autolock_minutes: Option<i64>,
+    pub min_app_version: Option<String>,
+    pub require_server_check: bool,
+    pub offline_grace_hours: Option<u32>,
+    pub last_server_check: Option<i64>,
+    pub codes_locked: bool,
+    pub server_denied: bool,
+    pub update_required: bool,
+    pub current_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutolockDto {
+    pub minutes: i64,
+    pub ceiling: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtpauthFieldsDto {
+    pub label: String,
+    pub account: String,
+    pub secret_base32: String,
+    pub algorithm: String,
+    pub digits: u32,
+    pub period: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigDto {
+    #[serde(default)]
+    pub umami_url: String,
+    #[serde(default)]
+    pub umami_website_id: String,
+    #[serde(default)]
+    pub from_server: String,
+}

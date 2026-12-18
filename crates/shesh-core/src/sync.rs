@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::client::ClientKind;
 use crate::vault::{
     normalized_secret, server_name_key, Credential, Folder, OrgCollection, PendingEdits, VaultData,
 };
@@ -756,11 +757,9 @@ pub fn confirm_folder_rename(folder: &mut Folder, sent_name: &str) {
     }
 }
 
-pub const UNLINKED_CODE: &str = "desktop_unlinked";
-
-pub fn body_says_unlinked(body: &str) -> bool {
+pub fn body_says_unlinked(client: ClientKind, body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
-        .is_ok_and(|value| value["detail"] == UNLINKED_CODE)
+        .is_ok_and(|value| value["detail"] == client.unlinked_code())
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -892,10 +891,10 @@ pub fn credential_quota_exhausted(used: usize, max: Option<i64>) -> bool {
     matches!(credential_quota_remaining(used, max), Some(0))
 }
 
-pub fn wipes_account_data(status: Option<u16>, body: &str) -> bool {
+pub fn wipes_account_data(client: ClientKind, status: Option<u16>, body: &str) -> bool {
     match status {
         None => false,
-        Some(401) => body_says_unlinked(body),
+        Some(401) => body_says_unlinked(client, body),
         Some(_) => false,
     }
 }
@@ -1522,25 +1521,62 @@ mod tests {
 
     #[test]
     fn detects_the_unlink_code_the_server_sends() {
-        assert!(body_says_unlinked(r#"{"detail":"desktop_unlinked"}"#));
-        assert!(body_says_unlinked("  {\"detail\": \"desktop_unlinked\"}  "));
+        assert!(body_says_unlinked(
+            ClientKind::Desktop,
+            r#"{"detail":"desktop_unlinked"}"#
+        ));
+        assert!(body_says_unlinked(
+            ClientKind::Desktop,
+            "  {\"detail\": \"desktop_unlinked\"}  "
+        ));
+    }
+
+    #[test]
+    fn each_client_detects_only_its_own_unlink_code() {
+        let android = r#"{"detail":"android_unlinked"}"#;
+        let desktop = r#"{"detail":"desktop_unlinked"}"#;
+        assert!(body_says_unlinked(ClientKind::Android, android));
+        assert!(!body_says_unlinked(ClientKind::Android, desktop));
+        assert!(!body_says_unlinked(ClientKind::Desktop, android));
+        assert!(wipes_account_data(ClientKind::Android, Some(401), android));
+        assert!(!wipes_account_data(ClientKind::Android, Some(401), desktop));
     }
 
     #[test]
     fn other_401_bodies_are_not_an_unlink() {
-        assert!(!body_says_unlinked(r#"{"detail":"session_expired"}"#));
-        assert!(!body_says_unlinked(r#"{"detail":"invalid_token"}"#));
-        assert!(!body_says_unlinked(""));
-        assert!(!body_says_unlinked("   "));
-        assert!(!body_says_unlinked("<html>502 Bad Gateway</html>"));
         assert!(!body_says_unlinked(
+            ClientKind::Desktop,
+            r#"{"detail":"session_expired"}"#
+        ));
+        assert!(!body_says_unlinked(
+            ClientKind::Desktop,
+            r#"{"detail":"invalid_token"}"#
+        ));
+        assert!(!body_says_unlinked(ClientKind::Desktop, ""));
+        assert!(!body_says_unlinked(ClientKind::Desktop, "   "));
+        assert!(!body_says_unlinked(
+            ClientKind::Desktop,
+            "<html>502 Bad Gateway</html>"
+        ));
+        assert!(!body_says_unlinked(
+            ClientKind::Desktop,
             r#"{"detail":{"code":"desktop_unlinked"}}"#
         ));
-        assert!(!body_says_unlinked(r#"{"code":"desktop_unlinked"}"#));
-        assert!(!body_says_unlinked(r#"[{"detail":"desktop_unlinked"}]"#));
-        assert!(!body_says_unlinked("\"desktop_unlinked\""));
-        assert!(!body_says_unlinked("desktop_unlinked"));
         assert!(!body_says_unlinked(
+            ClientKind::Desktop,
+            r#"{"code":"desktop_unlinked"}"#
+        ));
+        assert!(!body_says_unlinked(
+            ClientKind::Desktop,
+            r#"[{"detail":"desktop_unlinked"}]"#
+        ));
+        assert!(!body_says_unlinked(
+            ClientKind::Desktop,
+            "\"desktop_unlinked\""
+        ));
+        assert!(!body_says_unlinked(ClientKind::Desktop, "desktop_unlinked"));
+        assert!(!body_says_unlinked(
+            ClientKind::Desktop,
             r#"{"hint":"desktop_unlinked happens when…"}"#
         ));
     }
@@ -2221,47 +2257,64 @@ mod tests {
 
     #[test]
     fn an_update_required_response_never_wipes_account_data() {
-        assert!(!wipes_account_data(Some(426), ""));
+        assert!(!wipes_account_data(ClientKind::Desktop, Some(426), ""));
         assert!(!wipes_account_data(
+            ClientKind::Desktop,
             Some(426),
             r#"{"detail":"app_update_required"}"#
         ));
         assert!(!wipes_account_data(
+            ClientKind::Desktop,
             Some(426),
             r#"{"detail":"desktop_unlinked"}"#
         ));
-        assert!(!body_says_unlinked(r#"{"detail":"app_update_required"}"#));
+        assert!(!body_says_unlinked(
+            ClientKind::Desktop,
+            r#"{"detail":"app_update_required"}"#
+        ));
     }
 
     #[test]
     fn a_transport_failure_never_wipes_account_data() {
-        assert!(!wipes_account_data(None, ""));
+        assert!(!wipes_account_data(ClientKind::Desktop, None, ""));
         assert!(!wipes_account_data(
+            ClientKind::Desktop,
             None,
             r#"{"detail":"desktop_unlinked"}"#
         ));
-        assert!(!wipes_account_data(None, "desktop_unlinked"));
+        assert!(!wipes_account_data(
+            ClientKind::Desktop,
+            None,
+            "desktop_unlinked"
+        ));
     }
 
     #[test]
     fn only_an_explicit_unlinked_401_wipes_account_data() {
         assert!(wipes_account_data(
+            ClientKind::Desktop,
             Some(401),
             r#"{"detail":"desktop_unlinked"}"#
         ));
         assert!(!wipes_account_data(
+            ClientKind::Desktop,
             Some(401),
             r#"{"detail":{"code":"desktop_unlinked"}}"#
         ));
 
         assert!(!wipes_account_data(
+            ClientKind::Desktop,
             Some(401),
             r#"{"detail":"session_expired"}"#
         ));
-        assert!(!wipes_account_data(Some(401), ""));
+        assert!(!wipes_account_data(ClientKind::Desktop, Some(401), ""));
         for status in [200u16, 204, 400, 403, 404, 429, 500, 502, 503, 504] {
             assert!(
-                !wipes_account_data(Some(status), r#"{"detail":"desktop_unlinked"}"#),
+                !wipes_account_data(
+                    ClientKind::Desktop,
+                    Some(status),
+                    r#"{"detail":"desktop_unlinked"}"#
+                ),
                 "status {status} must never wipe, even with an unlinked body"
             );
         }

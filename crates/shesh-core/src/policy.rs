@@ -3,6 +3,8 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::client::ClientKind;
+
 pub const TRUSTED_POLICY_KEYS: &[(&str, &str)] = &[(
     "cb021d9321ea7e3e",
     "xMa/O6G4G6xcWQDlU80TC+rq2taXu1A1UqlkUmi8b50=",
@@ -11,8 +13,6 @@ pub const TRUSTED_POLICY_KEYS: &[(&str, &str)] = &[(
 pub const POLICY_KEY_IDS_HEADER: &str = "X-Policy-Key-Ids";
 
 pub const ORG_ACCESS_ACTIVE: &str = "active";
-
-pub const CLIENT_NAME: &str = "desktop";
 
 pub const ENVELOPE_FORMAT: u32 = 1;
 
@@ -137,6 +137,7 @@ fn carried_pubkey<'a>(keys: &[(&str, &'a str)], key_id: &str) -> Option<&'a str>
 }
 
 pub fn verify_blob_with_keys(
+    client: ClientKind,
     envelope_json: &str,
     keys: &[(&str, &str)],
     known_user_id: Option<&str>,
@@ -187,7 +188,7 @@ pub fn verify_blob_with_keys(
     if payload.key_id != env.key_id {
         return Verdict::Invalid(InvalidReason::KeyIdBinding);
     }
-    if payload.client != CLIENT_NAME {
+    if payload.client != client.policy_client() {
         return Verdict::Invalid(InvalidReason::Client);
     }
     if let Some(uid) = known_user_id {
@@ -202,8 +203,19 @@ pub fn verify_blob_with_keys(
     Verdict::Valid(payload)
 }
 
-pub fn verify_blob(envelope_json: &str, known_user_id: Option<&str>, now: i64) -> Verdict {
-    verify_blob_with_keys(envelope_json, TRUSTED_POLICY_KEYS, known_user_id, now)
+pub fn verify_blob(
+    client: ClientKind,
+    envelope_json: &str,
+    known_user_id: Option<&str>,
+    now: i64,
+) -> Verdict {
+    verify_blob_with_keys(
+        client,
+        envelope_json,
+        TRUSTED_POLICY_KEYS,
+        known_user_id,
+        now,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +230,7 @@ pub enum ApplyOutcome {
 }
 
 pub fn apply_response(
+    client: ClientKind,
     stored: Option<StoredClientPolicy>,
     blob: Option<&str>,
     org_access: Option<&str>,
@@ -225,6 +238,7 @@ pub fn apply_response(
     now: i64,
 ) -> (Option<StoredClientPolicy>, ApplyOutcome) {
     apply_response_trusting(
+        client,
         TRUSTED_POLICY_KEYS,
         stored,
         blob,
@@ -263,6 +277,7 @@ fn usable_stored(
 }
 
 pub fn apply_response_trusting(
+    client: ClientKind,
     keys: &[(&str, &str)],
     stored: Option<StoredClientPolicy>,
     blob: Option<&str>,
@@ -285,7 +300,7 @@ pub fn apply_response_trusting(
     };
     apply_verdict(
         stored,
-        verify_blob_with_keys(blob, keys, known_user_id, now),
+        verify_blob_with_keys(client, blob, keys, known_user_id, now),
     )
 }
 
@@ -534,7 +549,13 @@ mod tests {
 
     fn verify(envelope: &str, known_user_id: Option<&str>) -> Verdict {
         let (key_id, pubkey) = (test_key_id(), test_pubkey_b64());
-        verify_blob_with_keys(envelope, &[(&key_id, &pubkey)], known_user_id, NOW)
+        verify_blob_with_keys(
+            ClientKind::Desktop,
+            envelope,
+            &[(&key_id, &pubkey)],
+            known_user_id,
+            NOW,
+        )
     }
 
     fn apply(
@@ -544,6 +565,7 @@ mod tests {
     ) -> (Option<StoredClientPolicy>, ApplyOutcome) {
         let (key_id, pubkey) = (test_key_id(), test_pubkey_b64());
         apply_response_trusting(
+            ClientKind::Desktop,
             &[(&key_id, &pubkey)],
             stored,
             blob,
@@ -675,6 +697,7 @@ mod tests {
         );
 
         match verify_blob_with_keys(
+            ClientKind::Desktop,
             BACKEND_FIXTURE_ENVELOPE,
             &[(BACKEND_FIXTURE_KEY_ID, BACKEND_FIXTURE_PUBKEY_B64)],
             Some(ACCOUNT),
@@ -756,7 +779,7 @@ mod tests {
             Verdict::Invalid(InvalidReason::KeyId)
         );
         assert_eq!(
-            verify_blob(&env, Some(ACCOUNT), NOW),
+            verify_blob(ClientKind::Desktop, &env, Some(ACCOUNT), NOW),
             Verdict::Invalid(InvalidReason::KeyId)
         );
     }
@@ -791,6 +814,39 @@ mod tests {
         ));
         assert_eq!(
             verify(&env, Some(ACCOUNT)),
+            Verdict::Invalid(InvalidReason::Client)
+        );
+    }
+
+    #[test]
+    fn each_client_accepts_only_the_blobs_minted_for_it() {
+        let (key_id, pubkey) = (test_key_id(), test_pubkey_b64());
+        let keys = [(key_id.as_str(), pubkey.as_str())];
+        let android = envelope_for(&payload_json(
+            "android",
+            ACME,
+            7,
+            ACCOUNT,
+            NOW + 86_400,
+            &test_key_id(),
+            all_policies(),
+        ));
+        assert!(matches!(
+            verify_blob_with_keys(ClientKind::Android, &android, &keys, Some(ACCOUNT), NOW),
+            Verdict::Valid(_)
+        ));
+        assert_eq!(
+            verify(&android, Some(ACCOUNT)),
+            Verdict::Invalid(InvalidReason::Client)
+        );
+        assert_eq!(
+            verify_blob_with_keys(
+                ClientKind::Android,
+                &good_envelope(),
+                &keys,
+                Some(ACCOUNT),
+                NOW
+            ),
             Verdict::Invalid(InvalidReason::Client)
         );
     }
