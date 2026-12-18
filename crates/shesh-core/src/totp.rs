@@ -78,12 +78,12 @@ pub fn generate(
     let hs = hmac_digest(algorithm, &key, &counter_bytes)?;
 
     let offset = (hs[hs.len() - 1] & 0x0f) as usize;
-    let bin_code = ((u32::from(hs[offset]) & 0x7f) << 24)
-        | ((u32::from(hs[offset + 1]) & 0xff) << 16)
-        | ((u32::from(hs[offset + 2]) & 0xff) << 8)
-        | (u32::from(hs[offset + 3]) & 0xff);
+    let bin_code = ((u64::from(hs[offset]) & 0x7f) << 24)
+        | (u64::from(hs[offset + 1]) << 16)
+        | (u64::from(hs[offset + 2]) << 8)
+        | u64::from(hs[offset + 3]);
 
-    let modulo = 10u32.pow(digits);
+    let modulo = 10u64.pow(digits);
     let code = bin_code % modulo;
 
     Ok(format!("{:0width$}", code, width = digits as usize))
@@ -146,6 +146,24 @@ mod tests {
         let code = generate(&seed_sha1(), "SHA1", 6, 30, 59).unwrap();
         assert_eq!(code, "287082");
         assert_eq!(code.len(), 6);
+    }
+
+    const RFC4226_TRUNCATED_DECIMALS: &[u64] = &[
+        1284755224, 1094287082, 137359152, 1726969429, 1640338314, 868254676, 1918287922, 82162583,
+        673399871, 645520489,
+    ];
+
+    #[test]
+    fn nine_and_ten_digit_codes_keep_every_digit_of_the_truncated_value() {
+        for (count, decimal) in RFC4226_TRUNCATED_DECIMALS.iter().enumerate() {
+            let t = count as u64 * 30;
+            let ten = generate(&seed_sha1(), "SHA1", 10, 30, t).unwrap();
+            assert_eq!(ten, format!("{decimal:010}"), "10 digits @ count {count}");
+            let nine = generate(&seed_sha1(), "SHA1", 9, 30, t).unwrap();
+            assert_eq!(nine, format!("{:09}", decimal % 1_000_000_000));
+            let six = generate(&seed_sha1(), "SHA1", 6, 30, t).unwrap();
+            assert_eq!(six, format!("{:06}", decimal % 1_000_000));
+        }
     }
 
     #[test]

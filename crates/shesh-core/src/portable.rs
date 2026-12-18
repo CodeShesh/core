@@ -256,38 +256,99 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-pub fn parse_import(text: &str) -> Vec<ImportItem> {
-    let trimmed = text.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        let items = parse_json(text);
-        if !items.is_empty() {
-            return items;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedImport {
+    pub items: Vec<ImportItem>,
+    pub skipped: u32,
+}
+
+enum Entry {
+    Totp(ImportItem),
+    OtherType,
+}
+
+impl Extend<Entry> for ParsedImport {
+    fn extend<I: IntoIterator<Item = Entry>>(&mut self, entries: I) {
+        for entry in entries {
+            match entry {
+                Entry::Totp(item) => self.items.push(item),
+                Entry::OtherType => self.skipped += 1,
+            }
         }
     }
-    let csv = parse_csv(text);
-    if !csv.is_empty() {
-        return csv;
+}
+
+impl FromIterator<Entry> for ParsedImport {
+    fn from_iter<I: IntoIterator<Item = Entry>>(entries: I) -> Self {
+        let mut parsed = ParsedImport::default();
+        parsed.extend(entries);
+        parsed
+    }
+}
+
+fn is_totp_type(otp_type: Option<&str>) -> bool {
+    otp_type
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .is_none_or(|t| t.eq_ignore_ascii_case("totp"))
+}
+
+fn link_type(uri: &str) -> Option<&str> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if scheme.eq_ignore_ascii_case("steam") {
+        return Some(scheme);
+    }
+    if !scheme.eq_ignore_ascii_case("otpauth") {
+        return None;
+    }
+    rest.split(['/', '?']).next()
+}
+
+pub fn is_totp_link(uri: &str) -> bool {
+    is_totp_type(link_type(uri))
+}
+
+fn link_entry(uri: &str) -> Option<Entry> {
+    if !is_totp_link(uri) {
+        return Some(Entry::OtherType);
+    }
+    parse_otpauth_uri(uri).map(Entry::Totp)
+}
+
+fn is_otp_link(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.starts_with("otpauth://") || lower.starts_with("steam://")
+}
+
+pub fn parse_import(text: &str) -> ParsedImport {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Some(parsed) = parse_json(text) {
+            return parsed;
+        }
+    }
+    if let Some(parsed) = parse_csv(text) {
+        return parsed;
     }
     parse_uri_text(text)
 }
 
-pub fn parse_uri_text(text: &str) -> Vec<ImportItem> {
-    let mut items = Vec::new();
+pub fn parse_uri_text(text: &str) -> ParsedImport {
+    let mut parsed = ParsedImport::default();
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_lowercase();
-        if lower.starts_with("otpauth-migration://") {
-            items.extend(parse_google_migration(line));
-        } else if lower.starts_with("otpauth://") {
-            if let Some(item) = parse_otpauth_uri(line) {
-                items.push(item);
-            }
+        if line
+            .to_ascii_lowercase()
+            .starts_with("otpauth-migration://")
+        {
+            let migrated = parse_google_migration(line);
+            parsed.items.extend(migrated.items);
+            parsed.skipped += migrated.skipped;
+        } else if is_otp_link(line) {
+            parsed.extend(link_entry(line));
         }
     }
-    items
+    parsed
 }
 
 fn split_uri(uri: &str) -> (String, Vec<(String, String)>) {
@@ -464,17 +525,17 @@ fn parse_code_display_tags(code_display: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn parse_google_migration(uri: &str) -> Vec<ImportItem> {
+pub fn parse_google_migration(uri: &str) -> ParsedImport {
     let (_, pairs) = split_uri(uri);
     let data_param = match pairs.iter().find(|(k, _)| k == "data") {
         Some((_, v)) => pct_decode(v),
-        None => return Vec::new(),
+        None => return ParsedImport::default(),
     };
     let bytes = match BASE64.decode(data_param.as_bytes()) {
         Ok(b) => b,
         Err(_) => match data_encoding::BASE64URL.decode(data_param.as_bytes()) {
             Ok(b) => b,
-            Err(_) => return Vec::new(),
+            Err(_) => return ParsedImport::default(),
         },
     };
     decode_migration_payload(&bytes)
@@ -495,8 +556,8 @@ fn read_varint(data: &[u8], pos: &mut usize) -> u64 {
     value
 }
 
-fn decode_migration_payload(data: &[u8]) -> Vec<ImportItem> {
-    let mut items = Vec::new();
+fn decode_migration_payload(data: &[u8]) -> ParsedImport {
+    let mut parsed = ParsedImport::default();
     let mut pos = 0;
     while pos < data.len() {
         let tag = read_varint(data, &mut pos);
@@ -510,9 +571,7 @@ fn decode_migration_payload(data: &[u8]) -> Vec<ImportItem> {
             let field_data = &data[pos..pos + len];
             pos += len;
             if field == 1 {
-                if let Some(item) = decode_otp_parameters(field_data) {
-                    items.push(item);
-                }
+                parsed.extend(decode_otp_parameters(field_data));
             }
         } else if wire == 0 {
             let _ = read_varint(data, &mut pos);
@@ -520,7 +579,7 @@ fn decode_migration_payload(data: &[u8]) -> Vec<ImportItem> {
             break;
         }
     }
-    items
+    parsed
 }
 
 fn google_algorithm(value: u64) -> Option<&'static str> {
@@ -540,12 +599,21 @@ fn google_digits(value: u64) -> Option<u32> {
     }
 }
 
-fn decode_otp_parameters(data: &[u8]) -> Option<ImportItem> {
+fn google_otp_type(value: u64) -> Option<&'static str> {
+    match value {
+        1 => Some("HOTP"),
+        2 => Some("TOTP"),
+        _ => None,
+    }
+}
+
+fn decode_otp_parameters(data: &[u8]) -> Option<Entry> {
     let mut secret_bytes: Vec<u8> = Vec::new();
     let mut name = String::new();
     let mut issuer = String::new();
     let mut algorithm: Option<&'static str> = None;
     let mut digits: Option<u32> = None;
+    let mut otp_type: Option<&'static str> = None;
     let mut pos = 0;
     while pos < data.len() {
         let tag = read_varint(data, &mut pos);
@@ -569,11 +637,15 @@ fn decode_otp_parameters(data: &[u8]) -> Option<ImportItem> {
             match field {
                 4 => algorithm = google_algorithm(value),
                 5 => digits = google_digits(value),
+                6 => otp_type = google_otp_type(value),
                 _ => {}
             }
         } else {
             break;
         }
+    }
+    if !is_totp_type(otp_type) {
+        return Some(Entry::OtherType);
     }
     if secret_bytes.is_empty() {
         return None;
@@ -585,21 +657,24 @@ fn decode_otp_parameters(data: &[u8]) -> Option<ImportItem> {
         digits: digits.and_then(|d| normalize_digits(&d.to_string())),
         period: None,
     };
-    Some(import_item(
+    Some(Entry::Totp(import_item(
         &label,
         &account,
         &secret,
         None,
         Vec::new(),
         params,
-    ))
+    )))
 }
 
-pub fn parse_json(text: &str) -> Vec<ImportItem> {
-    let value: serde_json::Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
+fn json_otp_type<'a>(v: Option<&'a serde_json::Value>, keys: &[&str]) -> Option<&'a str> {
+    let v = v?;
+    keys.iter()
+        .find_map(|key| v.get(key).and_then(|t| t.as_str()))
+}
+
+pub fn parse_json(text: &str) -> Option<ParsedImport> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
 
     if let Some(entries) = value
         .get("db")
@@ -607,95 +682,112 @@ pub fn parse_json(text: &str) -> Vec<ImportItem> {
         .or_else(|| value.get("entries"))
         .and_then(|e| e.as_array())
     {
-        return entries
-            .iter()
-            .filter_map(|e| {
-                let secret = e
-                    .get("info")
-                    .and_then(|i| i.get("secret"))
-                    .and_then(|s| s.as_str())?;
-                let issuer = str_field(e, "issuer");
-                let name = str_field(e, "name");
-                Some(import_item(
-                    &first_nonempty(&[issuer, name.clone()], ""),
-                    &name,
-                    secret,
-                    None,
-                    Vec::new(),
-                    OtpParams::from_json(e.get("info"), &["algo"], &["digits"], &["period"]),
-                ))
-            })
-            .collect();
+        return Some(
+            entries
+                .iter()
+                .filter_map(|e| {
+                    if !is_totp_type(json_otp_type(Some(e), &["type"])) {
+                        return Some(Entry::OtherType);
+                    }
+                    let secret = e
+                        .get("info")
+                        .and_then(|i| i.get("secret"))
+                        .and_then(|s| s.as_str())?;
+                    let issuer = str_field(e, "issuer");
+                    let name = str_field(e, "name");
+                    Some(Entry::Totp(import_item(
+                        &first_nonempty(&[issuer, name.clone()], ""),
+                        &name,
+                        secret,
+                        None,
+                        Vec::new(),
+                        OtpParams::from_json(e.get("info"), &["algo"], &["digits"], &["period"]),
+                    )))
+                })
+                .collect(),
+        );
     }
 
     if let Some(services) = value.get("services").and_then(|s| s.as_array()) {
-        return services
-            .iter()
-            .filter_map(|s| {
-                let secret = s
-                    .get("otp")
-                    .and_then(|o| o.get("secret"))
-                    .and_then(|v| v.as_str())
-                    .or_else(|| s.get("secret").and_then(|v| v.as_str()))?;
-                let issuer = s
-                    .get("otp")
-                    .and_then(|o| o.get("issuer"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_default();
-                let name = str_field(s, "name");
-                let otp_account = s
-                    .get("otp")
-                    .and_then(|o| o.get("account"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_default();
-                Some(import_item(
-                    &first_nonempty(&[issuer, name.clone()], ""),
-                    &first_nonempty(&[otp_account, name], ""),
-                    secret,
-                    None,
-                    Vec::new(),
-                    OtpParams::from_json(s.get("otp"), &["algorithm"], &["digits"], &["period"]),
-                ))
-            })
-            .collect();
+        return Some(
+            services
+                .iter()
+                .filter_map(|s| {
+                    if !is_totp_type(json_otp_type(s.get("otp"), &["tokenType"])) {
+                        return Some(Entry::OtherType);
+                    }
+                    let secret = s
+                        .get("otp")
+                        .and_then(|o| o.get("secret"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| s.get("secret").and_then(|v| v.as_str()))?;
+                    let issuer = s
+                        .get("otp")
+                        .and_then(|o| o.get("issuer"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_default();
+                    let name = str_field(s, "name");
+                    let otp_account = s
+                        .get("otp")
+                        .and_then(|o| o.get("account"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_default();
+                    Some(Entry::Totp(import_item(
+                        &first_nonempty(&[issuer, name.clone()], ""),
+                        &first_nonempty(&[otp_account, name], ""),
+                        secret,
+                        None,
+                        Vec::new(),
+                        OtpParams::from_json(
+                            s.get("otp"),
+                            &["algorithm"],
+                            &["digits"],
+                            &["period"],
+                        ),
+                    )))
+                })
+                .collect(),
+        );
     }
 
     if let Some(accounts) = value.get("accounts").and_then(|a| a.as_array()) {
-        return accounts
-            .iter()
-            .filter_map(|a| {
-                let secret = a.get("secret").and_then(|v| v.as_str())?;
-                let issuer = str_field(a, "issuerName");
-                let original = str_field(a, "originalIssuer");
-                let user = str_field(a, "userName");
-                Some(import_item(
-                    &first_nonempty(&[issuer, original], ""),
-                    &user,
-                    secret,
-                    None,
-                    Vec::new(),
-                    OtpParams::from_json(Some(a), &["algorithm"], &["digits"], &["timeStep"]),
-                ))
-            })
-            .collect();
+        return Some(
+            accounts
+                .iter()
+                .filter_map(|a| {
+                    let secret = a.get("secret").and_then(|v| v.as_str())?;
+                    let issuer = str_field(a, "issuerName");
+                    let original = str_field(a, "originalIssuer");
+                    let user = str_field(a, "userName");
+                    Some(Entry::Totp(import_item(
+                        &first_nonempty(&[issuer, original], ""),
+                        &user,
+                        secret,
+                        None,
+                        Vec::new(),
+                        OtpParams::from_json(Some(a), &["algorithm"], &["digits"], &["timeStep"]),
+                    )))
+                })
+                .collect(),
+        );
     }
 
     if let Some(creds) = value.get("credentials").and_then(|c| c.as_array()) {
-        return extract_generic_array(creds);
+        return Some(extract_generic_array(creds));
     }
 
-    if let Some(arr) = value.as_array() {
-        return extract_generic_array(arr);
-    }
-
-    Vec::new()
+    value.as_array().map(|arr| extract_generic_array(arr))
 }
 
-fn extract_generic_array(arr: &[serde_json::Value]) -> Vec<ImportItem> {
-    let mut items = Vec::new();
+fn extract_generic_array(arr: &[serde_json::Value]) -> ParsedImport {
+    let mut parsed = ParsedImport::default();
     for item in arr {
+        if !is_totp_type(json_otp_type(Some(item), &["type", "kind"])) {
+            parsed.extend([Entry::OtherType]);
+            continue;
+        }
         let secret = item
             .get("secret_base32")
             .and_then(|v| v.as_str())
@@ -734,7 +826,7 @@ fn extract_generic_array(arr: &[serde_json::Value]) -> Vec<ImportItem> {
             (account_val, String::new())
         };
 
-        items.push(import_item(
+        parsed.extend([Entry::Totp(import_item(
             &label,
             &account_val,
             secret,
@@ -746,19 +838,19 @@ fn extract_generic_array(arr: &[serde_json::Value]) -> Vec<ImportItem> {
                 &["digits"],
                 &["period", "timer", "timeStep", "interval"],
             ),
-        ));
+        ))]);
     }
-    items
+    parsed
 }
 
-pub fn parse_csv(text: &str) -> Vec<ImportItem> {
+pub fn parse_csv(text: &str) -> Option<ParsedImport> {
     let lines: Vec<&str> = text
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect();
     if lines.len() < 2 {
-        return Vec::new();
+        return None;
     }
     let headers: Vec<String> = parse_csv_line(lines[0])
         .iter()
@@ -769,7 +861,7 @@ pub fn parse_csv(text: &str) -> Vec<ImportItem> {
 
     if let Some(totp_idx) = find("login_totp") {
         let name_idx = find("name");
-        let mut items = Vec::new();
+        let mut parsed = ParsedImport::default();
         for line in &lines[1..] {
             let cols = parse_csv_line(line);
             let totp = cols.get(totp_idx).cloned().unwrap_or_default();
@@ -784,37 +876,26 @@ pub fn parse_csv(text: &str) -> Vec<ImportItem> {
                     .unwrap_or_default()],
                 "Imported Code",
             );
-            if totp.to_lowercase().starts_with("otpauth://") {
-                if let Some(item) = parse_otpauth_uri(totp) {
-                    items.push(item);
-                } else {
-                    items.push(import_item(
-                        &name,
-                        "",
-                        totp,
-                        None,
-                        Vec::new(),
-                        OtpParams::default(),
-                    ));
-                }
-            } else if normalize_secret(totp).len() >= 8 {
-                items.push(import_item(
+            let raw_secret = || {
+                Entry::Totp(import_item(
                     &name,
                     "",
                     totp,
                     None,
                     Vec::new(),
                     OtpParams::default(),
-                ));
+                ))
+            };
+            if is_otp_link(totp) {
+                parsed.extend([link_entry(totp).unwrap_or_else(raw_secret)]);
+            } else if normalize_secret(totp).len() >= 8 {
+                parsed.extend([raw_secret()]);
             }
         }
-        return items;
+        return Some(parsed);
     }
 
-    let secret_idx = match find_any(&["secret_base32", "secret"]) {
-        Some(i) => i,
-        None => return Vec::new(),
-    };
+    let secret_idx = find_any(&["secret_base32", "secret"])?;
     let label_idx = find_any(&["label", "name", "account", "issuer"]);
     let account_idx = find("account");
     let logo_idx = find("logo");
@@ -867,7 +948,7 @@ pub fn parse_csv(text: &str) -> Vec<ImportItem> {
             OtpParams::from_text(Some(&algorithm), Some(&digits), Some(&period)),
         ));
     }
-    items
+    Some(ParsedImport { items, skipped: 0 })
 }
 
 fn parse_csv_line(line: &str) -> Vec<String> {
@@ -944,17 +1025,7 @@ pub fn aegis_entry_uuid(issuer: &str, name: &str, secret: &str) -> String {
     let digest = hasher.finalize();
     let mut b = [0u8; 16];
     b.copy_from_slice(&digest[..16]);
-    b[6] = (b[6] & 0x0f) | 0x80;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let hex = HEXLOWER.encode(&b);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    uuid::Builder::from_custom_bytes(b).into_uuid().to_string()
 }
 
 #[derive(Serialize)]
@@ -1279,8 +1350,8 @@ pub fn decrypt_aegis_vault(text: &str, password: &str) -> Result<String, AegisEr
     Err(AegisError::WrongPassword)
 }
 
-pub fn parse_aegis_encrypted(text: &str, password: &str) -> Result<Vec<ImportItem>, AegisError> {
-    Ok(parse_json(&decrypt_aegis_vault(text, password)?))
+pub fn parse_aegis_encrypted(text: &str, password: &str) -> Result<ParsedImport, AegisError> {
+    Ok(parse_json(&decrypt_aegis_vault(text, password)?).unwrap_or_default())
 }
 
 fn str_field(v: &serde_json::Value, key: &str) -> String {
@@ -1313,6 +1384,26 @@ mod tests {
     use super::*;
     use crate::vault::PendingEdits;
     use uuid::Uuid;
+
+    fn json_items(text: &str) -> Vec<ImportItem> {
+        parse_json(text).unwrap_or_default().items
+    }
+
+    fn csv_items(text: &str) -> Vec<ImportItem> {
+        parse_csv(text).unwrap_or_default().items
+    }
+
+    fn import_items(text: &str) -> Vec<ImportItem> {
+        parse_import(text).items
+    }
+
+    fn uri_items(text: &str) -> Vec<ImportItem> {
+        parse_uri_text(text).items
+    }
+
+    fn migration_items(uri: &str) -> Vec<ImportItem> {
+        parse_google_migration(uri).items
+    }
 
     fn cred(label: &str, account: Option<&str>, secret: &str) -> Credential {
         cred_with_params(label, account, secret, "SHA1", 6, 30)
@@ -1371,7 +1462,7 @@ mod tests {
         let refs: Vec<&Credential> = creds.iter().collect();
 
         let json = export_json(ClientKind::Desktop, &refs);
-        let parsed = parse_json(&json);
+        let parsed = json_items(&json);
 
         assert_eq!(parsed.len(), creds.len());
         let expected: Vec<_> = vec![
@@ -1404,7 +1495,7 @@ mod tests {
         let refs: Vec<&Credential> = creds.iter().collect();
 
         let uris = export_uris(&refs);
-        let parsed = parse_uri_text(&uris);
+        let parsed = uri_items(&uris);
 
         assert_eq!(parsed.len(), 2);
         assert_eq!(
@@ -1425,7 +1516,7 @@ mod tests {
         let refs: Vec<&Credential> = creds.iter().collect();
 
         let csv = export_csv(&refs);
-        let parsed = parse_csv(&csv);
+        let parsed = csv_items(&csv);
 
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].label, "Serv, Inc");
@@ -1440,7 +1531,7 @@ mod tests {
         let json = r#"{ "db": { "entries": [
             { "issuer": "GitHub", "name": "octocat", "info": { "secret": "jbswy3dpehpk3pxp" } }
         ] } }"#;
-        let items = parse_json(json);
+        let items = json_items(json);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "GitHub");
         assert_eq!(items[0].secret_base32, "JBSWY3DPEHPK3PXP");
@@ -1449,7 +1540,7 @@ mod tests {
     #[test]
     fn parses_bitwarden_csv() {
         let csv = "folder,name,login_totp\n,GitHub,JBSWY3DPEHPK3PXP\n,Google,otpauth://totp/Google:me?secret=KRSXG5CTMVRXEZLU&issuer=Google";
-        let items = parse_csv(csv);
+        let items = csv_items(csv);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].label, "GitHub");
         assert_eq!(items[0].secret_base32, "JBSWY3DPEHPK3PXP");
@@ -1478,7 +1569,7 @@ mod tests {
 
         let data = BASE64.encode(&payload);
         let uri = format!("otpauth-migration://offline?data={}", pct_encode(&data));
-        let items = parse_google_migration(&uri);
+        let items = migration_items(&uri);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "GitHub");
         assert_eq!(items[0].account.as_deref(), Some("octocat"));
@@ -1487,9 +1578,9 @@ mod tests {
 
     #[test]
     fn parse_import_dispatches_by_content() {
-        assert_eq!(parse_import("[]").len(), 0);
+        assert_eq!(import_items("[]").len(), 0);
         let uri = "otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
-        let items = parse_import(uri);
+        let items = import_items(uri);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "GitHub");
     }
@@ -1516,10 +1607,10 @@ mod tests {
 
         let json =
             r#"[{ "label": "Amazon", "secret_base32": "NBSWY3DPEB3W64TM", "issuer": "Shesh" }]"#;
-        assert_eq!(parse_json(json)[0].label, "Amazon");
+        assert_eq!(json_items(json)[0].label, "Amazon");
 
         let csv = "label,secret_base32,logo,issuer\nAmazon,NBSWY3DPEB3W64TM,,Shesh\n";
-        assert_eq!(parse_csv(csv)[0].label, "Amazon");
+        assert_eq!(csv_items(csv)[0].label, "Amazon");
 
         let mine =
             parse_otpauth_uri("otpauth://totp/Shesh:me?secret=JBSWY3DPEHPK3PXP&issuer=Shesh")
@@ -1572,23 +1663,23 @@ mod tests {
             );
         }
 
-        let csv = parse_csv("label,secret_base32,logo,issuer\nGitHub,JBSWY3DPEHPK3PXP,,GitHub\n");
+        let csv = csv_items("label,secret_base32,logo,issuer\nGitHub,JBSWY3DPEHPK3PXP,,GitHub\n");
         assert_eq!(csv[0].label, "GitHub");
         assert_eq!(csv[0].account, None);
-        let json = parse_json(r#"[{ "name": "Acme", "secret": "JBSWY3DPEHPK3PXP" }]"#);
+        let json = json_items(r#"[{ "name": "Acme", "secret": "JBSWY3DPEHPK3PXP" }]"#);
         assert_eq!(json[0].label, "Acme");
         assert_eq!(json[0].account, None);
-        let csv_email = parse_csv("label,secret_base32\nme@example.com,JBSWY3DPEHPK3PXP\n");
+        let csv_email = csv_items("label,secret_base32\nme@example.com,JBSWY3DPEHPK3PXP\n");
         assert_eq!(csv_email[0].label, "me@example.com");
         assert_eq!(csv_email[0].account, None);
     }
 
     #[test]
     fn an_issuer_beside_a_label_column_reads_the_same_in_json_and_csv() {
-        let json = parse_json(
+        let json = json_items(
             r#"[{ "issuer": "GitHub", "label": "octocat", "secret": "JBSWY3DPEHPK3PXP" }]"#,
         );
-        let csv = parse_csv("label,secret_base32,issuer\noctocat,JBSWY3DPEHPK3PXP,GitHub\n");
+        let csv = csv_items("label,secret_base32,issuer\noctocat,JBSWY3DPEHPK3PXP,GitHub\n");
         for items in [json, csv] {
             assert_eq!(items[0].label, "GitHub");
             assert_eq!(items[0].account.as_deref(), Some("octocat"));
@@ -1598,7 +1689,7 @@ mod tests {
     #[test]
     fn csv_quotes_and_spaced_secrets_survive() {
         let items =
-            parse_csv("label,account,secret_base32\n\"Acme \"\"Best\"\", Ltd\",ops@acme.example,JBSWY3DPEHPK3PXP\n");
+            csv_items("label,account,secret_base32\n\"Acme \"\"Best\"\", Ltd\",ops@acme.example,JBSWY3DPEHPK3PXP\n");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "Acme \"Best\", Ltd");
         assert_eq!(items[0].account.as_deref(), Some("ops@acme.example"));
@@ -1611,18 +1702,18 @@ mod tests {
             "JBSWY3DPEHPK3PXP"
         );
         assert_eq!(
-            parse_csv(&format!("label,secret_base32\nGitHub,\"{spaced}\"\n"))[0].secret_base32,
+            csv_items(&format!("label,secret_base32\nGitHub,\"{spaced}\"\n"))[0].secret_base32,
             "JBSWY3DPEHPK3PXP"
         );
         assert_eq!(
-            parse_json(&format!(
+            json_items(&format!(
                 "[{{ \"label\": \"GitHub\", \"secret_base32\": \"{spaced}\" }}]"
             ))[0]
                 .secret_base32,
             "JBSWY3DPEHPK3PXP"
         );
         assert_eq!(
-            parse_csv(&format!("name,login_totp\nGitHub,\"{spaced}\"\n"))[0].secret_base32,
+            csv_items(&format!("name,login_totp\nGitHub,\"{spaced}\"\n"))[0].secret_base32,
             "JBSWY3DPEHPK3PXP"
         );
     }
@@ -1733,25 +1824,25 @@ mod tests {
 
     #[test]
     fn string_typed_parameters_coerce_the_way_raivo_writes_them() {
-        let raivo = parse_json(
+        let raivo = json_items(
             r#"[{ "issuer": "GitHub", "account": "octocat", "secret": "JBSWY3DPEHPK3PXP",
                   "algorithm": "SHA256", "digits": "8", "timer": "60" }]"#,
         );
         assert_eq!(params_of(&raivo[0]), (Some("SHA256"), Some(8), Some(60)));
 
-        let aegis = parse_json(
+        let aegis = json_items(
             r#"{ "db": { "entries": [ { "issuer": "GitHub", "name": "octocat",
                   "info": { "secret": "JBSWY3DPEHPK3PXP", "algo": "SHA512", "digits": 8, "period": 45 } } ] } }"#,
         );
         assert_eq!(params_of(&aegis[0]), (Some("SHA512"), Some(8), Some(45)));
 
-        let twofas = parse_json(
+        let twofas = json_items(
             r#"{ "services": [ { "name": "GitHub", "otp": { "account": "octocat",
                   "secret": "JBSWY3DPEHPK3PXP", "algorithm": "SHA256", "digits": 8, "period": 60 } } ] }"#,
         );
         assert_eq!(params_of(&twofas[0]), (Some("SHA256"), Some(8), Some(60)));
 
-        let lastpass = parse_json(
+        let lastpass = json_items(
             r#"{ "accounts": [ { "issuerName": "GitHub", "userName": "octocat",
                   "secret": "JBSWY3DPEHPK3PXP", "algorithm": "SHA256", "digits": 7, "timeStep": 20 } ] }"#,
         );
@@ -1761,24 +1852,24 @@ mod tests {
             let json = format!(
                 "[{{ \"label\": \"A\", \"secret\": \"JBSWY3DPEHPK3PXP\", \"{key}\": 90 }}]"
             );
-            assert_eq!(parse_json(&json)[0].period, Some(90), "{key}");
+            assert_eq!(json_items(&json)[0].period, Some(90), "{key}");
         }
     }
 
     #[test]
     fn a_generic_csv_carries_the_parameter_columns() {
-        let items = parse_csv(
+        let items = csv_items(
             "label,account,secret_base32,algorithm,digits,period,logo\n\
              GitHub,octocat,JBSWY3DPEHPK3PXP,SHA256,8,60,github\n",
         );
         assert_eq!(params_of(&items[0]), (Some("SHA256"), Some(8), Some(60)));
 
-        let alt = parse_csv("name,secret,algo,digits,timer\nAcme,JBSWY3DPEHPK3PXP,sha512,7,15\n");
+        let alt = csv_items("name,secret,algo,digits,timer\nAcme,JBSWY3DPEHPK3PXP,sha512,7,15\n");
         assert_eq!(params_of(&alt[0]), (Some("SHA512"), Some(7), Some(15)));
-        let bare = parse_csv("label,secret_base32\nAcme,JBSWY3DPEHPK3PXP\n");
+        let bare = csv_items("label,secret_base32\nAcme,JBSWY3DPEHPK3PXP\n");
         assert_eq!(params_of(&bare[0]), (None, None, None));
 
-        let bitwarden = parse_csv(
+        let bitwarden = csv_items(
             "folder,name,login_totp\n,GitHub,otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP&digits=8&period=60\n",
         );
         assert_eq!(params_of(&bitwarden[0]), (None, Some(8), Some(60)));
@@ -1819,7 +1910,7 @@ mod tests {
                 pct_encode(&BASE64.encode(&payload))
             );
 
-            let items = parse_google_migration(&uri);
+            let items = migration_items(&uri);
             assert_eq!(items.len(), 1, "algorithm {algorithm} digits {digits}");
             assert_eq!(
                 params_of(&items[0]),
@@ -1857,7 +1948,7 @@ mod tests {
             export_csv(&refs),
             export_uris(&refs),
         ] {
-            let items = parse_import(&content);
+            let items = import_items(&content);
             assert_eq!(items.len(), 3, "{content}");
             assert_eq!(
                 items.iter().map(params_of).collect::<Vec<_>>(),
@@ -1914,7 +2005,7 @@ mod tests {
         for name in names {
             let content = std::fs::read_to_string(fixtures_dir().join(&name))
                 .unwrap_or_else(|_| panic!("fixture {name} is missing"));
-            let got = normalize(&parse_import(&content));
+            let got = normalize(&import_items(&content));
             assert_eq!(
                 got, expected[&name],
                 "fixture {name}: desktop parser disagrees with the reference"
@@ -2015,7 +2106,9 @@ mod tests {
         let vault = export_aegis_encrypted(&refs, &password).expect("export");
 
         assert!(is_aegis_encrypted(&vault));
-        let items = parse_aegis_encrypted(&vault, &password).expect("import");
+        let items = parse_aegis_encrypted(&vault, &password)
+            .expect("import")
+            .items;
         let got: Vec<_> = items.iter().map(item_ident).collect();
         let expected: Vec<_> = creds
             .iter()
@@ -2077,7 +2170,7 @@ mod tests {
             decrypt_aegis_vault(&plain, &random_password(32)),
             Err(AegisError::NotEncrypted)
         );
-        assert_eq!(parse_import(&plain).len(), 3);
+        assert_eq!(import_items(&plain).len(), 3);
 
         for junk in ["", "not json", "{}", "[1,2,3]", "otpauth://totp/X?secret=A"] {
             assert!(!is_aegis_encrypted(junk), "{junk} looked encrypted");
@@ -2117,8 +2210,193 @@ mod tests {
             export_csv(&refs),
             export_uris(&refs),
         ] {
-            let got: Vec<_> = parse_import(&content).iter().map(item_ident).collect();
+            let got: Vec<_> = import_items(&content).iter().map(item_ident).collect();
             assert_eq!(got, expected, "round trip lost data for:\n{content}");
         }
+    }
+
+    fn random_secret() -> String {
+        BASE32_NOPAD.encode(&rand::random::<[u8; 10]>())
+    }
+
+    const TYPED_FORMATS: &[&str] = &[
+        "aegis",
+        "2fas",
+        "andotp",
+        "raivo",
+        "google-migration",
+        "bitwarden",
+        "otpauth-links",
+    ];
+
+    fn other_types_of(format: &str) -> &'static [&'static str] {
+        match format {
+            "raivo" | "google-migration" => &["hotp"],
+            _ => &["hotp", "steam"],
+        }
+    }
+
+    fn migration_uri(entries: &[(&str, &str, &str)]) -> String {
+        let mut payload = Vec::new();
+        for (otp_type, name, secret) in entries {
+            let secret_bytes = BASE32_NOPAD.decode(secret.as_bytes()).unwrap();
+            let mut otp = vec![0x0a, secret_bytes.len() as u8];
+            otp.extend_from_slice(&secret_bytes);
+            otp.extend_from_slice(&[0x12, name.len() as u8]);
+            otp.extend_from_slice(name.as_bytes());
+            otp.extend_from_slice(&[0x30, if *otp_type == "hotp" { 1 } else { 2 }]);
+            payload.extend_from_slice(&[0x0a, otp.len() as u8]);
+            payload.extend_from_slice(&otp);
+        }
+        format!(
+            "otpauth-migration://offline?data={}",
+            pct_encode(&BASE64.encode(&payload))
+        )
+    }
+
+    fn link_of(otp_type: &str, name: &str, secret: &str) -> String {
+        match otp_type {
+            "steam" => format!("steam://{secret}"),
+            "hotp" => format!("otpauth://hotp/{name}?secret={secret}&issuer={name}&counter=0"),
+            _ => format!("otpauth://totp/{name}?secret={secret}&issuer={name}"),
+        }
+    }
+
+    fn file_in(format: &str, entries: &[(&str, &str, &str)]) -> String {
+        let upper = |t: &str| t.to_ascii_uppercase();
+        let list = |entry: &dyn Fn(&str, &str, &str) -> serde_json::Value| {
+            serde_json::Value::Array(entries.iter().map(|(t, n, s)| entry(t, n, s)).collect())
+        };
+        match format {
+            "aegis" => serde_json::json!({
+                "version": 1,
+                "db": { "version": 2, "entries": list(&|t, n, s| serde_json::json!({
+                    "type": t, "name": n, "issuer": n,
+                    "info": { "secret": s, "algo": "SHA1", "digits": 6 }
+                })) }
+            })
+            .to_string(),
+            "2fas" => serde_json::json!({
+                "schemaVersion": 4,
+                "services": list(&|t, n, s| serde_json::json!({
+                    "name": n, "secret": s,
+                    "otp": { "issuer": n, "tokenType": upper(t), "digits": 6 }
+                }))
+            })
+            .to_string(),
+            "andotp" => list(&|t, n, s| {
+                serde_json::json!({
+                    "secret": s, "issuer": n, "label": n, "type": upper(t), "digits": 6
+                })
+            })
+            .to_string(),
+            "raivo" => list(&|t, n, s| {
+                serde_json::json!({
+                    "issuer": n, "account": "", "secret": s, "kind": upper(t),
+                    "digits": "6", "timer": "30", "counter": "0"
+                })
+            })
+            .to_string(),
+            "google-migration" => migration_uri(entries),
+            "bitwarden" => {
+                let mut csv = String::from("folder,type,name,login_username,login_totp\n");
+                for (t, n, s) in entries {
+                    csv.push_str(&format!(",login,{n},me@example.com,{}\n", link_of(t, n, s)));
+                }
+                csv
+            }
+            "otpauth-links" => entries
+                .iter()
+                .map(|(t, n, s)| link_of(t, n, s))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("no builder for {other}"),
+        }
+    }
+
+    #[test]
+    fn a_file_of_only_hotp_or_steam_entries_is_recognized_and_counted() {
+        for format in TYPED_FORMATS {
+            let entries: Vec<(String, String, String)> = other_types_of(format)
+                .iter()
+                .flat_map(|t| {
+                    [1, 2].map(|i| (t.to_string(), format!("Acme{t}{i}"), random_secret()))
+                })
+                .collect();
+            let entries: Vec<(&str, &str, &str)> = entries
+                .iter()
+                .map(|(t, n, s)| (t.as_str(), n.as_str(), s.as_str()))
+                .collect();
+            let file = file_in(format, &entries);
+            assert_eq!(
+                parse_import(&file),
+                ParsedImport {
+                    items: vec![],
+                    skipped: entries.len() as u32
+                },
+                "{format}:\n{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mixed_file_imports_its_totp_entries_and_counts_the_rest() {
+        for format in TYPED_FORMATS {
+            let (first, last) = (random_secret(), random_secret());
+            let others: Vec<(String, String, String)> = other_types_of(format)
+                .iter()
+                .map(|t| (t.to_string(), format!("Acme{t}"), random_secret()))
+                .collect();
+            let mut entries = vec![("totp", "First", first.as_str())];
+            entries.extend(
+                others
+                    .iter()
+                    .map(|(t, n, s)| (t.as_str(), n.as_str(), s.as_str())),
+            );
+            entries.push(("totp", "Last", last.as_str()));
+            let file = file_in(format, &entries);
+
+            let parsed = parse_import(&file);
+            let imported: Vec<(&str, &str)> = parsed
+                .items
+                .iter()
+                .map(|i| (i.label.as_str(), i.secret_base32.as_str()))
+                .collect();
+            assert_eq!(
+                imported,
+                [("First", first.as_str()), ("Last", last.as_str())],
+                "{format}:\n{file}"
+            );
+            assert_eq!(parsed.skipped, others.len() as u32, "{format}:\n{file}");
+        }
+    }
+
+    #[test]
+    fn a_type_field_reads_in_any_case_and_its_absence_means_totp() {
+        let secret = random_secret();
+        for otp_type in [None, Some("totp"), Some("TOTP"), Some(" Totp ")] {
+            let mut entry = serde_json::json!({ "secret": secret, "issuer": "Acme" });
+            if let Some(t) = otp_type {
+                entry["type"] = serde_json::json!(t);
+            }
+            let parsed = parse_import(&serde_json::json!([entry]).to_string());
+            assert_eq!((parsed.items.len(), parsed.skipped), (1, 0), "{otp_type:?}");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_aegis_vault_counts_the_entries_it_skips() {
+        let (kept, skipped) = (random_secret(), random_secret());
+        let db = file_in(
+            "aegis",
+            &[("totp", "Kept", &kept), ("hotp", "Skipped", &skipped)],
+        );
+        let db = serde_json::from_str::<serde_json::Value>(&db).unwrap()["db"].to_string();
+        let password = random_password(16);
+        let vault = encrypt_aegis_vault(&db, &password).unwrap();
+        let parsed = parse_aegis_encrypted(&vault, &password).unwrap();
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].secret_base32, kept);
+        assert_eq!(parsed.skipped, 1);
     }
 }
