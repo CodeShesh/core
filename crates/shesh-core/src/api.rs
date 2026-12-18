@@ -6,6 +6,8 @@ pub(crate) const DEFAULT_SERVER_URL: &str = "https://shesh.net";
 
 pub(crate) const LIMIT_ERR: &str = "credential_limit_reached";
 
+pub(crate) const IN_TRASH_ERR: &str = "credential_in_trash";
+
 pub(crate) const TRANSPORT_ERR: &str = "sync_transport_failed";
 
 pub(crate) enum HttpErr {
@@ -13,6 +15,7 @@ pub(crate) enum HttpErr {
     Unlinked,
     NotFound,
     LimitReached,
+    InTrash,
     UpdateRequired,
     AccountDenied,
     Transport,
@@ -104,6 +107,11 @@ pub(crate) fn classify_plain(client: ClientKind, status: u16, body: &str) -> Htt
             }
         }
         404 => HttpErr::NotFound,
+        409 if serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|value| value["detail"] == IN_TRASH_ERR) =>
+        {
+            HttpErr::InTrash
+        }
         426 => HttpErr::UpdateRequired,
         _ => HttpErr::Other,
     }

@@ -93,6 +93,49 @@ pub struct Credential {
     pub server_revision: Option<i64>,
     #[serde(default)]
     pub pending: PendingEdits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_attempt: Option<CreateAttempt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateAttempt {
+    pub client_reference: String,
+    #[serde(default)]
+    pub sent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateState<'a> {
+    NotSent,
+    SentUnknown { client_reference: &'a str },
+    Confirmed,
+}
+
+impl Credential {
+    pub fn create_state(&self) -> CreateState<'_> {
+        match (&self.server_id, &self.create_attempt) {
+            (Some(_), _) => CreateState::Confirmed,
+            (None, Some(attempt)) if attempt.sent => CreateState::SentUnknown {
+                client_reference: &attempt.client_reference,
+            },
+            (None, _) => CreateState::NotSent,
+        }
+    }
+
+    pub fn mark_create_sent(&mut self) -> &str {
+        let attempt = self.create_attempt.get_or_insert_with(|| CreateAttempt {
+            client_reference: Uuid::new_v4().to_string(),
+            sent: false,
+        });
+        attempt.sent = true;
+        &attempt.client_reference
+    }
+
+    pub fn client_reference(&self) -> Option<&str> {
+        self.create_attempt
+            .as_ref()
+            .map(|attempt| attempt.client_reference.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1224,6 +1267,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         }
     }
 
@@ -2527,9 +2571,29 @@ mod tests {
         let secret = random_secret();
         let token = Uuid::new_v4().to_string();
         let credential_id = Uuid::new_v4();
+        let unsent_id = Uuid::new_v4();
         let folder_id = Uuid::new_v4();
         let plaintext = serde_json::json!({
             "credentials": [{
+                "id": unsent_id,
+                "label": "Never sent",
+                "account": null,
+                "secret_base32": random_secret(),
+                "algorithm": "SHA1",
+                "digits": 6,
+                "period": 30,
+                "folder_ids": [],
+                "logo": null,
+                "server_id": null,
+                "created_at": 1_700_000_000,
+                "updated_at": 1_700_000_100,
+                "deleted": false,
+                "is_shared": false,
+                "shared_by": null,
+                "collection_ids": [],
+                "server_revision": null,
+                "pending": {"identity": false, "folders": false, "totp": false}
+            }, {
                 "id": credential_id,
                 "label": "Example",
                 "account": "user@example.com",
@@ -2587,6 +2651,11 @@ mod tests {
         assert_eq!(c.secret_base32, secret);
         assert_eq!(c.folder_ids, vec![folder_id]);
         assert!(c.pending.folders);
+        assert_eq!(c.create_state(), CreateState::Confirmed);
+        assert_eq!(
+            v.get_credential(unsent_id).unwrap().create_state(),
+            CreateState::NotSent
+        );
         assert_eq!(v.access_token(), Some(token.as_str()));
         assert_eq!(v.autolock_minutes(), 15);
 
@@ -2594,7 +2663,11 @@ mod tests {
         v.save().unwrap();
 
         let reopened = Vault::unlock(&path, &password).unwrap();
-        assert_eq!(reopened.list_credentials().len(), 2);
+        assert_eq!(reopened.list_credentials().len(), 3);
+        assert_eq!(
+            reopened.get_credential(unsent_id).unwrap().create_state(),
+            CreateState::NotSent
+        );
         assert_eq!(
             reopened
                 .get_credential(credential_id)

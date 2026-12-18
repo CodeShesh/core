@@ -352,9 +352,24 @@ fn api_send_json(
     body: Option<&serde_json::Value>,
     tp: &TransportCtx,
 ) -> Result<serde_json::Value, HttpErr> {
+    api_send_json_status(client, server, method, path, token, body, tp).map(|(_, value)| value)
+}
+
+fn api_send_json_status(
+    client: &ApiClient<'_>,
+    server: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&serde_json::Value>,
+    tp: &TransportCtx,
+) -> Result<(u16, serde_json::Value), HttpErr> {
     let (status, text) = api_exchange(client, server, method, path, token, body, tp)?;
     match status {
-        200..=299 => Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)),
+        200..=299 => Ok((
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        )),
         _ => Err(classify_plain(client.kind(), status, &text)),
     }
 }
@@ -492,7 +507,7 @@ enum FolderJob {
 
 enum CredentialJob {
     Create {
-        local_id: uuid::Uuid,
+        client_reference: String,
         payload: serde_json::Value,
         sent: Box<Credential>,
         folders_sent: bool,
@@ -506,6 +521,60 @@ enum CredentialJob {
         local_id: uuid::Uuid,
         server_id: String,
     },
+}
+
+struct CreateAnswer {
+    client_reference: String,
+    outcome: CreateOutcome,
+}
+
+enum CreateOutcome {
+    Created {
+        server_id: String,
+        replayed: bool,
+        sent: Box<Credential>,
+        folders_sent: bool,
+    },
+    InTrash,
+    LimitReached,
+}
+
+impl CreateAnswer {
+    fn settle(self, data: &mut crate::vault::VaultData) {
+        let reference = Some(self.client_reference.as_str());
+        let unsettled = |c: &Credential| c.server_id.is_none() && c.client_reference() == reference;
+        match self.outcome {
+            CreateOutcome::InTrash => data.credentials.retain(|c| !unsettled(c)),
+            CreateOutcome::LimitReached => {
+                if let Some(attempt) = data
+                    .credentials
+                    .iter_mut()
+                    .find(|c| unsettled(c))
+                    .and_then(|c| c.create_attempt.as_mut())
+                {
+                    attempt.sent = false;
+                }
+            }
+            CreateOutcome::Created {
+                server_id,
+                replayed,
+                sent,
+                folders_sent,
+            } => {
+                let holds = if replayed {
+                    sync::ServerHolds::Unknown
+                } else {
+                    sync::ServerHolds::Sent {
+                        snapshot: &sent,
+                        folders_sent,
+                    }
+                };
+                if let Some(c) = data.credentials.iter_mut().find(|c| unsettled(c)) {
+                    sync::settle_create(c, &server_id, holds);
+                }
+            }
+        }
+    }
 }
 
 impl Core {
@@ -1024,6 +1093,7 @@ impl Core {
             }
             next.set_linked_user_id(found);
             next.set_pending_link(None);
+            sync::forget_unsettled_deletions(next.data_mut());
             commit_then(&mut state, next, |state| {
                 state.needs_reauth = false;
                 state.bump_link_epoch();
@@ -1462,31 +1532,29 @@ impl Core {
             for action in sync::plan_credential_push(v.data(), &withheld) {
                 match action {
                     CredentialPush::Create(uuid) => {
-                        if let Some((payload, sent, folders_sent)) =
-                            v.data().credentials.iter().find(|c| c.id == uuid).map(|c| {
-                                let folder_ids: Vec<&str> = c
-                                    .folder_ids
-                                    .iter()
-                                    .filter_map(|fid| folder_id_map.get(fid).map(String::as_str))
-                                    .collect();
-                                let payload = json!({
-                                    "label": sync::compose_site_label(&c.label, c.account.as_deref()),
-                                    "secret_base32": c.secret_base32,
-                                    "logo": c.logo,
-                                    "folder_ids": folder_ids,
-                                    "algorithm": c.algorithm,
-                                    "digits": c.digits,
-                                    "period": c.period,
-                                });
-                                let folders_sent = folder_ids.len() == c.folder_ids.len();
-                                (payload, Box::new(c.clone()), folders_sent)
-                            })
+                        if let Some(c) = v.data_mut().credentials.iter_mut().find(|c| c.id == uuid)
                         {
+                            let client_reference = c.mark_create_sent().to_string();
+                            let folder_ids: Vec<&str> = c
+                                .folder_ids
+                                .iter()
+                                .filter_map(|fid| folder_id_map.get(fid).map(String::as_str))
+                                .collect();
+                            let payload = json!({
+                                "label": sync::compose_site_label(&c.label, c.account.as_deref()),
+                                "secret_base32": c.secret_base32,
+                                "logo": c.logo,
+                                "folder_ids": folder_ids,
+                                "algorithm": c.algorithm,
+                                "digits": c.digits,
+                                "period": c.period,
+                                "client_reference": client_reference,
+                            });
                             jobs.push(CredentialJob::Create {
-                                local_id: uuid,
+                                folders_sent: folder_ids.len() == c.folder_ids.len(),
+                                client_reference,
                                 payload,
-                                sent,
-                                folders_sent,
+                                sent: Box::new(c.clone()),
                             });
                         }
                     }
@@ -1521,7 +1589,7 @@ impl Core {
             jobs
         };
 
-        let mut cred_ids_resolved: Vec<(uuid::Uuid, String, bool)> = Vec::new();
+        let mut creates_answered: Vec<CreateAnswer> = Vec::new();
         let mut cred_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut cred_groups_sent: Vec<(Credential, PendingEdits)> = Vec::new();
         for job in cred_jobs {
@@ -1530,12 +1598,12 @@ impl Core {
             }
             match job {
                 CredentialJob::Create {
-                    local_id,
+                    client_reference,
                     payload,
                     sent,
                     folders_sent,
                 } => {
-                    match api_send_json(
+                    match api_send_json_status(
                         &client,
                         &server,
                         "POST",
@@ -1544,21 +1612,33 @@ impl Core {
                         Some(&payload),
                         &tp,
                     ) {
-                        Ok(resp) => {
-                            if let Some(sid) = resp.get("id").and_then(|x| x.as_str()) {
-                                cred_ids_resolved.push((local_id, sid.to_string(), folders_sent));
-                                cred_groups_sent.push((
-                                    *sent,
-                                    PendingEdits {
-                                        identity: true,
-                                        folders: folders_sent,
-                                        totp: true,
+                        Ok((status, resp)) => {
+                            if let Some(sid) = resp
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .filter(|sid| !sid.is_empty())
+                            {
+                                creates_answered.push(CreateAnswer {
+                                    client_reference,
+                                    outcome: CreateOutcome::Created {
+                                        server_id: sid.to_string(),
+                                        replayed: status != 201,
+                                        sent,
+                                        folders_sent,
                                     },
-                                ));
+                                });
                                 report.pushed += 1;
                             }
                         }
+                        Err(HttpErr::InTrash) => creates_answered.push(CreateAnswer {
+                            client_reference,
+                            outcome: CreateOutcome::InTrash,
+                        }),
                         Err(HttpErr::LimitReached) => {
+                            creates_answered.push(CreateAnswer {
+                                client_reference,
+                                outcome: CreateOutcome::LimitReached,
+                            });
                             if !report.errors.iter().any(|e| e == LIMIT_ERR) {
                                 report.errors.push(LIMIT_ERR.to_string());
                             }
@@ -1672,17 +1752,8 @@ impl Core {
         {
             let mut state = op.current_state()?;
             let mut v = state.vault.as_ref().ok_or("locked")?.clone();
-            for (local_id, sid, folders_sent) in cred_ids_resolved {
-                if let Some(c) = v
-                    .data_mut()
-                    .credentials
-                    .iter_mut()
-                    .find(|c| c.id == local_id)
-                {
-                    c.server_id = Some(sid);
-                    c.server_revision = Some(0);
-                    c.pending.folders |= !folders_sent;
-                }
+            for answer in creates_answered {
+                answer.settle(v.data_mut());
             }
             for local_id in cred_tombstones_done {
                 v.data_mut().credentials.retain(|c| c.id != local_id);
@@ -1921,7 +1992,7 @@ mod tests {
         NONCE_HEADER, SEALED_V1, TRANSPORT_HEADER,
     };
     use crate::vault::OrgCollection;
-    use crate::vault::{save_faults, SaveStep, SavedFile};
+    use crate::vault::{save_faults, CreateState, SaveStep, SavedFile};
 
     const SERVER: &str = "https://shesh.example.test";
 
@@ -2176,6 +2247,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: Some(1),
             pending: PendingEdits::default(),
+            create_attempt: None,
         }
     }
 
@@ -2999,38 +3071,67 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_during_a_push_stops_the_run_before_its_next_request() {
-        let account = linked(ClientKind::Desktop);
-        let first = add_local(&account.core, "First");
-        add_local(&account.core, "Second");
-        let wire = account.wire.clone();
-        let core = Arc::clone(&account.core);
-        let password = account.password.clone();
-        let http = FakeHttp::answering(move |req| {
-            let path = path_of(req);
-            if path == ClientKind::Desktop.sync_route() {
-                return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
-            }
-            if path == ME_ROUTE {
-                return Ok(wire.sealed(req, 200, &json!({})));
-            }
-            relock(&core, &password);
-            Ok(wire.sealed(req, 201, &json!({ "id": random_id() })))
-        });
+    fn a_lock_during_a_push_stops_the_run_and_its_confirmed_create_is_not_sent_again() {
+        for echoes in ECHOES {
+            let account = linked(ClientKind::Desktop);
+            let first = add_local(&account.core, "First");
+            let second = add_local(&account.core, "Second");
+            let server = CodeServer::new(&account, echoes);
+            let (inner, core, password) = (
+                server.clone(),
+                Arc::clone(&account.core),
+                account.password.clone(),
+            );
+            let http = FakeHttp::answering(move |req| {
+                let answer = inner.answer(req);
+                if path_of(req) == CREDENTIALS_ROUTE {
+                    relock(&core, &password);
+                }
+                answer
+            });
 
-        let report = account.core.sync_now(&http, false);
+            let report = account.core.sync_now(&http, false);
 
-        assert_eq!(
-            http.sent().iter().map(line).collect::<Vec<_>>(),
-            vec![
-                "GET /api/v1/desktop/sync".to_string(),
-                format!("POST {CREDENTIALS_ROUTE}"),
-            ]
-        );
-        let data = account.core.list_data().unwrap();
-        let first = data.credentials.iter().find(|c| c.id == first).unwrap();
-        assert_eq!(first.server_id, None);
-        assert!(report.unwrap().skipped);
+            assert_eq!(
+                sent_lines(&http),
+                vec![
+                    "GET /api/v1/desktop/sync".to_string(),
+                    format!("POST {CREDENTIALS_ROUTE}"),
+                ]
+            );
+            assert!(report.unwrap().skipped);
+            let confirmed = server.rows()[0].clone();
+            let first_reference = confirmed["client_reference"].as_str().unwrap().to_string();
+            let unsettled = stored(&account.core, &first).unwrap();
+            assert_eq!(unsettled.server_id, None);
+            assert_eq!(unsettled.client_reference(), Some(first_reference.as_str()));
+            let second_reference = stored(&account.core, &second)
+                .unwrap()
+                .client_reference()
+                .unwrap()
+                .to_string();
+
+            let next = server.http();
+            let report = account.core.sync_now(&next, true).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new());
+            if echoes {
+                assert_eq!(server.references_sent(&next), vec![second_reference]);
+                assert_eq!(server.rows().len(), 2);
+                assert_eq!(
+                    stored(&account.core, &first).unwrap().server_id.as_deref(),
+                    confirmed["id"].as_str()
+                );
+                assert_eq!(labels(&account.core), ["First", "Second"]);
+            } else {
+                assert_eq!(
+                    server.references_sent(&next),
+                    vec![first_reference, second_reference]
+                );
+                assert_eq!(server.rows().len(), 3);
+                assert_eq!(labels(&account.core), ["First", "First", "Second"]);
+            }
+        }
     }
 
     #[test]
@@ -5322,5 +5423,499 @@ mod tests {
 
             assert_eq!(export(), (1, false, true), "names org: {names_org}");
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum CreateFate {
+        Refused,
+        AnswerLost,
+    }
+
+    #[derive(Clone)]
+    struct CodeServer {
+        wire: Wire,
+        echoes: bool,
+        rows: Arc<Mutex<Vec<Value>>>,
+        fates: Arc<Mutex<Vec<CreateFate>>>,
+    }
+
+    impl CodeServer {
+        fn new(account: &Linked, echoes: bool) -> Self {
+            CodeServer {
+                wire: account.wire.clone(),
+                echoes,
+                rows: Arc::new(Mutex::new(Vec::new())),
+                fates: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn then(&self, fate: CreateFate) {
+            self.fates.lock().unwrap().push(fate);
+        }
+
+        fn rows(&self) -> Vec<Value> {
+            self.rows.lock().unwrap().clone()
+        }
+
+        fn answer(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            let path = path_of(req);
+            if path == self.wire.kind.sync_route() {
+                let rows = self
+                    .rows()
+                    .into_iter()
+                    .map(|mut row| {
+                        if !self.echoes {
+                            row.as_object_mut().unwrap().remove("client_reference");
+                        }
+                        row
+                    })
+                    .collect();
+                return Ok(self.wire.sealed(req, 200, &pull_body(rows)));
+            }
+            if path == ME_ROUTE {
+                return Ok(self.wire.sealed(req, 200, &json!({})));
+            }
+            if path == CREDENTIALS_ROUTE {
+                let fate = {
+                    let mut fates = self.fates.lock().unwrap();
+                    (!fates.is_empty()).then(|| fates.remove(0))
+                };
+                if fate == Some(CreateFate::Refused) {
+                    return Err(HttpError::Unreachable);
+                }
+                let body = self.wire.opened(req);
+                let mut rows = self.rows.lock().unwrap();
+                let replayed = rows
+                    .iter()
+                    .find(|row| self.echoes && row["client_reference"] == body["client_reference"])
+                    .map(|row| row["id"].clone());
+                let (status, id) = match replayed {
+                    Some(id) => (200, id),
+                    None => {
+                        let id = json!(random_id());
+                        rows.push(json!({
+                            "id": id,
+                            "label": body["label"],
+                            "secret_base32": body["secret_base32"],
+                            "algorithm": body["algorithm"],
+                            "digits": body["digits"],
+                            "period": body["period"],
+                            "folder_ids": body["folder_ids"],
+                            "logo": body["logo"],
+                            "updated_at": now_unix(),
+                            "revision": 1,
+                            "client_reference": body["client_reference"],
+                        }));
+                        (201, id)
+                    }
+                };
+                if fate == Some(CreateFate::AnswerLost) {
+                    return Err(HttpError::Unreachable);
+                }
+                return Ok(self.wire.sealed(req, status, &json!({ "id": id })));
+            }
+            if let Some(id) = path.strip_prefix(&format!("{CREDENTIALS_ROUTE}/")) {
+                if req.method == "DELETE" {
+                    self.rows.lock().unwrap().retain(|row| row["id"] != id);
+                    return Ok(self.wire.sealed(req, 200, &json!({})));
+                }
+            }
+            panic!("unexpected {}", line(req));
+        }
+
+        fn http(&self) -> FakeHttp {
+            let server = self.clone();
+            FakeHttp::answering(move |req| server.answer(req))
+        }
+
+        fn references_sent(&self, http: &FakeHttp) -> Vec<String> {
+            http.sent()
+                .iter()
+                .filter(|req| req.method == "POST" && path_of(req) == CREDENTIALS_ROUTE)
+                .map(|req| {
+                    self.wire.opened(req)["client_reference"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        }
+    }
+
+    const ECHOES: [bool; 2] = [false, true];
+
+    fn stored(core: &Core, id: &str) -> Option<Credential> {
+        with_vault(core, |v| {
+            v.data()
+                .credentials
+                .iter()
+                .find(|c| c.id.to_string() == id)
+                .cloned()
+        })
+    }
+
+    fn sent_lines(http: &FakeHttp) -> Vec<String> {
+        http.sent().iter().map(line).collect()
+    }
+
+    #[test]
+    fn a_create_reference_is_saved_before_its_request_and_reused_on_every_retry() {
+        for echoes in ECHOES {
+            let account = linked(ClientKind::Desktop);
+            let id = add_local(&account.core, "Local");
+            let server = CodeServer::new(&account, echoes);
+            server.then(CreateFate::Refused);
+            server.then(CreateFate::Refused);
+            let vault_path = account.dir.path().join("shesh.vault");
+            let password = account.password.clone();
+            let on_disk: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+            let (inner, seen) = (server.clone(), Arc::clone(&on_disk));
+            let http = FakeHttp::answering(move |req| {
+                if req.method == "POST" && path_of(req) == CREDENTIALS_ROUTE {
+                    let vault = Vault::unlock(&vault_path, &password).unwrap();
+                    let reference = vault
+                        .list_credentials()
+                        .first()
+                        .and_then(|c| c.client_reference())
+                        .map(String::from);
+                    seen.lock().unwrap().push(reference);
+                }
+                inner.answer(req)
+            });
+
+            account.core.sync_now(&http, false).unwrap();
+            account.core.sync_now(&http, true).unwrap();
+            let restarted = reopened(&account);
+            assert!(matches!(
+                stored(&restarted, &id).unwrap().create_state(),
+                CreateState::SentUnknown { .. }
+            ));
+            restarted.sync_now(&http, true).unwrap();
+
+            let sent = server.references_sent(&http);
+            assert_eq!(sent.len(), 3);
+            assert!(sent.iter().all(|reference| *reference == sent[0]));
+            assert_eq!(*on_disk.lock().unwrap(), vec![Some(sent[0].clone()); 3]);
+            let settled = stored(&restarted, &id).unwrap();
+            assert_eq!(settled.create_state(), CreateState::Confirmed);
+            assert_eq!(server.rows().len(), 1);
+            assert_eq!(
+                settled.server_id.as_deref(),
+                server.rows()[0]["id"].as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_whose_reference_could_not_be_saved_is_not_sent() {
+        let account = linked(ClientKind::Desktop);
+        let folder = account.core.folder_add("Work".into()).unwrap();
+        let id = account
+            .core
+            .credential_add(CredentialInput {
+                label: "Local".into(),
+                secret_base32: secret(),
+                folder_ids: Some(vec![folder]),
+                ..CredentialInput::default()
+            })
+            .unwrap();
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == FOLDERS_ROUTE {
+                save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                return Ok(wire.sealed(req, 201, &json!({ "id": random_id() })));
+            }
+            Ok(wire.sealed(req, 200, &pull_body(Vec::new())))
+        });
+
+        assert!(account.core.sync_now(&http, false).is_err());
+
+        assert_eq!(
+            sent_lines(&http),
+            vec![
+                "GET /api/v1/desktop/sync".to_string(),
+                format!("POST {FOLDERS_ROUTE}"),
+            ]
+        );
+        assert_eq!(
+            stored(&account.core, &id).unwrap().create_state(),
+            CreateState::NotSent
+        );
+    }
+
+    #[test]
+    fn a_lost_create_answer_is_adopted_from_an_echoing_pull_without_a_second_create() {
+        for echoes in ECHOES {
+            let account = linked(ClientKind::Desktop);
+            let id = add_local(&account.core, "Local");
+            let server = CodeServer::new(&account, echoes);
+            server.then(CreateFate::AnswerLost);
+            let first = server.http();
+            account.core.sync_now(&first, false).unwrap();
+            let reference = server.references_sent(&first)[0].clone();
+
+            let second = server.http();
+            let report = account.core.sync_now(&second, true).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new());
+            let local = stored(&account.core, &id).unwrap();
+            assert_eq!(local.create_state(), CreateState::Confirmed);
+            if echoes {
+                assert_eq!(server.references_sent(&second), Vec::<String>::new());
+                assert_eq!(server.rows().len(), 1);
+                assert_eq!(local.server_id.as_deref(), server.rows()[0]["id"].as_str());
+                assert_eq!(local.pending, PendingEdits::default());
+                assert_eq!(labels(&account.core), ["Local"]);
+            } else {
+                assert_eq!(server.references_sent(&second), vec![reference]);
+                assert_eq!(server.rows().len(), 2);
+                assert_eq!(labels(&account.core), ["Local", "Local"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_201_keeps_an_edit_made_after_the_send_and_a_200_keeps_every_group_pending() {
+        for replayed in [false, true] {
+            let account = linked(ClientKind::Desktop);
+            let id = add_local(&account.core, "Local");
+            let server_id = random_id();
+            let (wire, core, local, answered_id) = (
+                account.wire.clone(),
+                Arc::clone(&account.core),
+                id.clone(),
+                server_id.clone(),
+            );
+            let http = FakeHttp::answering(move |req| {
+                let path = path_of(req);
+                if path == ClientKind::Desktop.sync_route() {
+                    return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
+                }
+                if path == ME_ROUTE {
+                    return Ok(wire.sealed(req, 200, &json!({})));
+                }
+                if !replayed {
+                    core.credential_update(
+                        local.clone(),
+                        crate::dto::CredentialPatch {
+                            label: Some("Renamed".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                }
+                let status = if replayed { 200 } else { 201 };
+                Ok(wire.sealed(req, status, &json!({ "id": answered_id })))
+            });
+
+            account.core.sync_now(&http, false).unwrap();
+
+            let settled = stored(&account.core, &id).unwrap();
+            assert_eq!(settled.server_id.as_deref(), Some(server_id.as_str()));
+            assert_eq!(settled.create_state(), CreateState::Confirmed);
+            let every_group = PendingEdits {
+                identity: true,
+                folders: true,
+                totp: true,
+            };
+            let renamed_only = PendingEdits {
+                identity: true,
+                ..PendingEdits::default()
+            };
+            assert_eq!(
+                settled.pending,
+                if replayed { every_group } else { renamed_only }
+            );
+        }
+    }
+
+    #[test]
+    fn a_replayed_create_is_compared_by_the_next_full_pull() {
+        let account = linked(ClientKind::Desktop);
+        let id = add_local(&account.core, "Local");
+        let server_id = random_id();
+        let (wire, answered_id) = (account.wire.clone(), server_id.clone());
+        let replay = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            CREDENTIALS_ROUTE => Ok(wire.sealed(req, 200, &json!({ "id": answered_id }))),
+            ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ => Ok(wire.sealed(req, 200, &pull_body(Vec::new()))),
+        });
+        account.core.sync_now(&replay, false).unwrap();
+        let local = stored(&account.core, &id).unwrap();
+        let mut row = server_credential(&server_id, "Local");
+        row["secret_base32"] = json!(local.secret_base32);
+        let wire = account.wire.clone();
+        let pull = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ => Ok(wire.sealed(req, 200, &pull_body(vec![row.clone()]))),
+        });
+
+        account.core.sync_now(&pull, true).unwrap();
+
+        assert_eq!(
+            sent_lines(&pull),
+            vec![
+                "GET /api/v1/desktop/sync".to_string(),
+                format!("GET {ME_ROUTE}"),
+            ]
+        );
+        assert_eq!(
+            stored(&account.core, &id).unwrap().pending,
+            PendingEdits::default()
+        );
+    }
+
+    fn create_answered(status: u16, body: Value) -> (Linked, String, SyncReport, Vec<String>) {
+        let account = linked(ClientKind::Desktop);
+        let id = add_local(&account.core, "Local");
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            CREDENTIALS_ROUTE => Ok(wire.sealed(req, status, &body)),
+            ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ => Ok(wire.sealed(req, 200, &pull_body(Vec::new()))),
+        });
+        let report = account.core.sync_now(&http, false).unwrap();
+        let references = CodeServer::new(&account, false).references_sent(&http);
+        (account, id, report, references)
+    }
+
+    #[test]
+    fn a_create_in_the_server_trash_removes_the_local_code() {
+        let (account, id, _report, _) =
+            create_answered(409, json!({ "detail": crate::api::IN_TRASH_ERR }));
+
+        assert_eq!(stored(&account.core, &id), None);
+        assert_eq!(labels(&account.core), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_create_over_the_limit_returns_to_not_sent_and_keeps_its_reference() {
+        let (account, id, report, sent) = create_answered(403, json!({ "detail": LIMIT_ERR }));
+
+        assert_eq!(report.errors, vec![LIMIT_ERR.to_string()]);
+        let refused = stored(&account.core, &id).unwrap();
+        assert_eq!(refused.create_state(), CreateState::NotSent);
+        assert_eq!(refused.client_reference(), Some(sent[0].as_str()));
+
+        let server = CodeServer::new(&account, true);
+        let retry = server.http();
+        account.core.sync_now(&retry, true).unwrap();
+        assert_eq!(server.references_sent(&retry), sent);
+        assert_eq!(
+            stored(&account.core, &id).unwrap().create_state(),
+            CreateState::Confirmed
+        );
+    }
+
+    #[test]
+    fn a_create_answered_without_a_readable_id_stays_sent_unknown() {
+        for (status, body) in [
+            (201, json!({})),
+            (200, json!({ "id": "" })),
+            (201, json!(7)),
+        ] {
+            let (account, id, _report, sent) = create_answered(status, body);
+
+            assert_eq!(
+                stored(&account.core, &id).unwrap().create_state(),
+                CreateState::SentUnknown {
+                    client_reference: &sent[0]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_unsettled_create_stays_hidden_until_an_echoing_pull_lets_it_be_deleted() {
+        for echoes in ECHOES {
+            let account = linked(ClientKind::Desktop);
+            let id = add_local(&account.core, "Local");
+            let server = CodeServer::new(&account, echoes);
+            server.then(CreateFate::Refused);
+            let first = server.http();
+            account.core.sync_now(&first, false).unwrap();
+            let reference = server.references_sent(&first)[0].clone();
+
+            account.core.credential_delete(id.clone()).unwrap();
+
+            let reauth = || Reauth::Password(account.password.clone());
+            assert_eq!(labels(&account.core), Vec::<String>::new());
+            assert!(account.core.codes_now().unwrap().is_empty());
+            assert_eq!(
+                account
+                    .core
+                    .vault_export(reauth(), "json".into(), None)
+                    .unwrap()
+                    .count,
+                0
+            );
+            assert_eq!(
+                code(account.core.credential_reveal(id.clone(), reauth())),
+                "not_found"
+            );
+            assert!(account.core.code_for(id.clone(), now_unix()).is_err());
+            assert_eq!(account.core.link_status().unwrap().credentials_used, 0);
+
+            let absent = server.http();
+            account.core.sync_now(&absent, true).unwrap();
+            assert!(matches!(
+                stored(&account.core, &id),
+                Some(tombstone) if tombstone.deleted
+                    && tombstone.secret_base32.is_empty()
+                    && tombstone.client_reference() == Some(reference.as_str())
+            ));
+            assert_eq!(
+                sent_lines(&absent),
+                vec![
+                    "GET /api/v1/desktop/sync".to_string(),
+                    format!("GET {ME_ROUTE}"),
+                ]
+            );
+
+            let mut late_row = server_credential(&random_id(), "Local");
+            late_row["client_reference"] = json!(reference);
+            server.rows.lock().unwrap().push(late_row.clone());
+            let shown = server.http();
+            account.core.sync_now(&shown, true).unwrap();
+
+            if echoes {
+                assert!(sent_lines(&shown).contains(&format!(
+                    "DELETE {CREDENTIALS_ROUTE}/{}",
+                    late_row["id"].as_str().unwrap()
+                )));
+                assert_eq!(server.rows(), Vec::<Value>::new());
+                assert_eq!(stored(&account.core, &id), None);
+                assert_eq!(labels(&account.core), Vec::<String>::new());
+            } else {
+                assert!(!sent_lines(&shown).iter().any(|l| l.starts_with("DELETE")));
+                assert!(stored(&account.core, &id).unwrap().deleted);
+                assert_eq!(labels(&account.core), ["Local"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_link_drops_the_tombstones_of_unsettled_creates() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        let deleted = add_local(&core, "Deleted");
+        let kept = add_local(&core, "Kept");
+        core.edit(|v| {
+            for c in v.data_mut().credentials.iter_mut() {
+                c.mark_create_sent();
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+        core.credential_delete(deleted.clone()).unwrap();
+        assert!(stored(&core, &deleted).is_some());
+
+        link_again(&core);
+
+        assert_eq!(stored(&core, &deleted), None);
+        assert!(matches!(
+            stored(&core, &kept).unwrap().create_state(),
+            CreateState::SentUnknown { .. }
+        ));
     }
 }

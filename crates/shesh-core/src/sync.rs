@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::client::ClientKind;
 use crate::vault::{
-    normalized_secret, server_name_key, Credential, Folder, OrgCollection, PendingEdits, VaultData,
+    normalized_secret, server_name_key, CreateState, Credential, Folder, OrgCollection,
+    PendingEdits, VaultData,
 };
 
 fn default_algorithm() -> String {
@@ -44,6 +45,8 @@ pub struct ServerCredential {
     pub collection_ids: Vec<String>,
     #[serde(default)]
     pub revision: i64,
+    #[serde(default)]
+    pub client_reference: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -250,6 +253,15 @@ pub fn merge_pull(
             .filter_map(|sid| folder_map.get(sid.as_str()).copied())
             .collect();
 
+        if let Some(local) = sc.client_reference.as_deref().and_then(|reference| {
+            data.credentials
+                .iter_mut()
+                .find(|c| c.server_id.is_none() && c.client_reference() == Some(reference))
+        }) {
+            settle_create(local, &sc.id, ServerHolds::Copy(sc, &mapped_folders));
+            continue;
+        }
+
         match data
             .credentials
             .iter()
@@ -309,6 +321,7 @@ pub fn merge_pull(
                     collection_ids: sc.collection_ids.clone(),
                     server_revision: Some(sc.revision),
                     pending: PendingEdits::default(),
+                    create_attempt: None,
                 });
                 stats.pulled += 1;
             }
@@ -480,12 +493,13 @@ pub fn plan_credential_push(data: &VaultData, withheld: &HashSet<String>) -> Vec
     let mut out = Vec::new();
     for c in &data.credentials {
         if c.deleted {
-            match &c.server_id {
-                Some(sid) => out.push(CredentialPush::Delete {
+            match (&c.server_id, c.create_state()) {
+                (Some(sid), _) => out.push(CredentialPush::Delete {
                     local_id: c.id,
                     server_id: sid.clone(),
                 }),
-                None => out.push(CredentialPush::PurgeTombstone(c.id)),
+                (None, CreateState::SentUnknown { .. }) => {}
+                (None, _) => out.push(CredentialPush::PurgeTombstone(c.id)),
             }
         } else if let Some(sid) = &c.server_id {
             if c.pending.any() && !withheld.contains(sid) {
@@ -545,6 +559,49 @@ pub fn plan_credential_update(
         put_groups,
         rotate,
     }
+}
+
+pub enum ServerHolds<'a> {
+    Copy(&'a ServerCredential, &'a [Uuid]),
+    Sent {
+        snapshot: &'a Credential,
+        folders_sent: bool,
+    },
+    Unknown,
+}
+
+pub fn settle_create(c: &mut Credential, server_id: &str, holds: ServerHolds<'_>) {
+    c.server_id = Some(server_id.to_string());
+    c.create_attempt = None;
+    c.pending = PendingEdits {
+        identity: true,
+        folders: true,
+        totp: true,
+    };
+    match holds {
+        ServerHolds::Copy(sc, server_folders) => {
+            clear_pending_the_server_already_has(c, sc, server_folders);
+            c.server_revision = Some(sc.revision);
+        }
+        ServerHolds::Sent {
+            snapshot,
+            folders_sent,
+        } => {
+            let sent_groups = PendingEdits {
+                identity: true,
+                folders: folders_sent,
+                totp: true,
+            };
+            clear_sent_groups(c, snapshot, &sent_groups);
+            c.server_revision = Some(0);
+        }
+        ServerHolds::Unknown => c.server_revision = Some(0),
+    }
+}
+
+pub fn forget_unsettled_deletions(data: &mut VaultData) {
+    data.credentials
+        .retain(|c| !(c.deleted && c.server_id.is_none()));
 }
 
 pub fn clear_sent_groups(c: &mut Credential, sent: &Credential, groups: &PendingEdits) {
@@ -788,7 +845,8 @@ pub fn wipe_account_data(data: &mut VaultData, now: i64) -> UnlinkWipe {
     data.folders.retain(|f| f.server_id.is_none() && !f.deleted);
 
     let before = data.credentials.len();
-    data.credentials.retain(|c| c.server_id.is_none());
+    data.credentials
+        .retain(|c| c.server_id.is_none() && !c.deleted);
     stats.credentials_removed = before - data.credentials.len();
     stats.credentials_kept = data.credentials.len();
 
@@ -1025,6 +1083,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         }
     }
 
@@ -1060,6 +1119,7 @@ mod tests {
             shared_by: None,
             collection_ids: Vec::new(),
             revision: 0,
+            client_reference: None,
         }
     }
 
@@ -1677,6 +1737,27 @@ mod tests {
     }
 
     #[test]
+    fn wipe_drops_the_tombstone_of_an_unsettled_create_and_keeps_the_live_one() {
+        let mut data = empty_data();
+        let mut tombstone = local_cred("Gone", None, 100);
+        tombstone.mark_create_sent();
+        tombstone.deleted = true;
+        let mut live = local_cred("Kept", None, 100);
+        let reference = live.mark_create_sent().to_string();
+        data.credentials = vec![tombstone, live];
+
+        wipe_account_data(&mut data, 900);
+
+        assert_eq!(data.credentials.len(), 1);
+        assert_eq!(
+            data.credentials[0].create_state(),
+            CreateState::SentUnknown {
+                client_reference: &reference
+            }
+        );
+    }
+
+    #[test]
     fn plan_folder_push_classifies_create_and_update() {
         let mut data = empty_data();
         let f_create = local_folder("New", None, 100);
@@ -1804,6 +1885,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         });
         vault.remove_folder(fid).unwrap();
         assert_eq!(vault.list_credentials().len(), 1);

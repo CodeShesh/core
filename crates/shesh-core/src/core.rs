@@ -459,6 +459,7 @@ impl Core {
                 collection_ids: Vec::new(),
                 server_revision: None,
                 pending: PendingEdits::default(),
+                create_attempt: None,
             };
             let id = vault.add_credential(cred);
             Ok((id.to_string(), true))
@@ -1089,6 +1090,7 @@ pub(crate) fn import_into_vault(
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         };
         vault.add_credential(cred);
         imported += 1;
@@ -1144,6 +1146,7 @@ mod import_export_tests {
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         }
     }
 
