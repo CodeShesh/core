@@ -201,8 +201,8 @@ impl Core {
         self.0.link_cancel()
     }
 
-    pub fn link_finalize(&self) -> Result<LinkStatusDto, CoreError> {
-        self.0.link_finalize()
+    pub fn link_finalize(&self, http: Arc<dyn Http>) -> Result<LinkStatusDto, CoreError> {
+        self.0.link_finalize(http.as_ref())
     }
 
     pub fn link_status(&self) -> Result<LinkStatusDto, CoreError> {

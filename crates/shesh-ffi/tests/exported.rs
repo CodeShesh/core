@@ -128,7 +128,10 @@ fn a_link_starts_and_polls_through_the_apps_http_client() {
         format!("https://shesh.example.test/connect/android?token={token}")
     );
     assert!(!polled.connected);
-    assert_eq!(core.link_finalize().unwrap_err().code(), "no_pending_link");
+    assert_eq!(
+        core.link_finalize(http.clone()).unwrap_err().code(),
+        "no_pending_link"
+    );
     let pending = core.pending_link().unwrap().unwrap();
     assert_eq!(pending.connect_url, started.connect_url);
     assert_eq!(pending.server_url, "https://shesh.example.test");

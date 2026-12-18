@@ -231,6 +231,10 @@ pub struct PendingLink {
     pub language: Option<String>,
     #[serde(default)]
     pub transport_server_public_key: Option<String>,
+    #[serde(default)]
+    pub expected_user_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
