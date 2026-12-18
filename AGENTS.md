@@ -30,11 +30,12 @@ The Android libraries and the Kotlin bindings, on Linux with the Android NDK ins
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install --locked cargo-ndk --version 4.1.2
 cargo ndk -t arm64-v8a -t x86_64 build --release --locked --lib -p shesh-ffi
+cargo build --locked -p shesh-ffi --features cli --bin uniffi-bindgen
 cargo build --locked -p shesh-ffi
-cargo run --locked -p shesh-ffi --features cli --bin uniffi-bindgen -- generate target/debug/libshesh_ffi.so --language kotlin --out-dir <dir>
+target/debug/uniffi-bindgen generate target/debug/libshesh_ffi.so --language kotlin --out-dir <dir>
 ```
 
-Library-mode generation reads the unstripped host library, and writes one Kotlin package per crate (`uniffi.shesh_core` and `uniffi.shesh_ffi`). The `panic-probe` feature of `shesh-ffi` adds `probe_panic`, which panics on purpose so that an app's debug build can show a panic arriving as an error. A release build leaves it out even with the feature on. To generate its bindings, build with `--features panic-probe` and copy the library aside first, because `cargo run` rebuilds `target/debug/libshesh_ffi.so` without that feature.
+Library-mode generation reads the unstripped host library, and writes one Kotlin package per crate (`uniffi.shesh_core` and `uniffi.shesh_ffi`). The `panic-probe` feature of `shesh-ffi` adds `probe_panic`, which panics on purpose so that an app's debug build can show a panic arriving as an error. A release build leaves it out even with the feature on. To generate its bindings, build with `--features panic-probe` and run the generator before the next build, because every build of `shesh-ffi` rewrites `target/debug/libshesh_ffi.so`.
 
 `node tests-js/run.js` builds and runs the `aegis_crosscheck` example, so it needs the Rust toolchain too. `node tests-js/run.js --update` rewrites `expected-site.json` from the fixtures; review the diff before you commit it.
 

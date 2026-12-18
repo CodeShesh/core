@@ -4,19 +4,15 @@ use rand::distributions::{Alphanumeric, DistString};
 use shesh_core::{ClientKind, DeviceInfo, HostConfig, Http, HttpError, HttpRequest, HttpResponse};
 use shesh_ffi::Core;
 
-type Answer = Box<dyn Fn() -> Result<HttpResponse, HttpError> + Send + Sync>;
-
 struct FakeHttp {
-    answer: Answer,
+    answer: Result<HttpResponse, HttpError>,
     sent: Mutex<Vec<HttpRequest>>,
 }
 
 impl FakeHttp {
-    fn answering(
-        answer: impl Fn() -> Result<HttpResponse, HttpError> + Send + Sync + 'static,
-    ) -> Arc<Self> {
+    fn answering(answer: Result<HttpResponse, HttpError>) -> Arc<Self> {
         Arc::new(FakeHttp {
-            answer: Box::new(answer),
+            answer,
             sent: Mutex::new(Vec::new()),
         })
     }
@@ -29,7 +25,7 @@ impl FakeHttp {
 impl Http for FakeHttp {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         self.sent.lock().unwrap().push(request);
-        (self.answer)()
+        self.answer.clone()
     }
 }
 
@@ -93,14 +89,11 @@ fn a_wrong_password_returns_its_error_code() {
 fn the_config_is_fetched_through_the_apps_http_client() {
     let dir = tempfile::tempdir().unwrap();
     let core = core_in(&dir);
-    let http = FakeHttp::answering(|| {
-        Ok(HttpResponse {
-            status: 200,
-            headers: Vec::new(),
-            body: br#"{"umami_url":"https://stats.example.test","umami_website_id":"site"}"#
-                .to_vec(),
-        })
-    });
+    let http = FakeHttp::answering(Ok(HttpResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: br#"{"umami_url":"https://stats.example.test","umami_website_id":"site"}"#.to_vec(),
+    }));
 
     let config = core.fetch_config(http.clone()).unwrap();
 
@@ -117,7 +110,7 @@ fn the_config_is_fetched_through_the_apps_http_client() {
 fn a_cancelled_request_returns_the_cancelled_code() {
     let dir = tempfile::tempdir().unwrap();
     let core = core_in(&dir);
-    let http = FakeHttp::answering(|| Err(HttpError::Cancelled));
+    let http = FakeHttp::answering(Err(HttpError::Cancelled));
 
     let error = core.fetch_config(http).unwrap_err();
 

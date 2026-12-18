@@ -104,34 +104,35 @@ jobs:
       - name: Build the Android libraries
         run: cargo ndk -t arm64-v8a -t x86_64 build --release --locked --lib -p shesh-ffi
 
-      # Each library is copied aside before the next build, because a build
-      # with other features overwrites the same file in target/.
+      # The generator runs right after each library build, because a build with
+      # other features overwrites the same file in target/.
       - name: Generate the Kotlin bindings
         run: |
           set -euo pipefail
           out="${RUNNER_TEMP}/bindings"
-          mkdir -p "${out}/lib-default" "${out}/lib-probe" "${out}/lib-release-probe"
+          cargo build --locked -p shesh-ffi --features cli --bin uniffi-bindgen
+          generate() {
+            target/debug/uniffi-bindgen generate "$1" \
+              --language kotlin --no-format --out-dir "${out}/$2"
+          }
           cargo build --locked -p shesh-ffi
-          cp target/debug/libshesh_ffi.so "${out}/lib-default/"
+          generate target/debug/libshesh_ffi.so default
           cargo build --locked -p shesh-ffi --features panic-probe
-          cp target/debug/libshesh_ffi.so "${out}/lib-probe/"
+          generate target/debug/libshesh_ffi.so probe
           cargo build --locked --release -p shesh-ffi --features panic-probe
-          cp target/release/libshesh_ffi.so "${out}/lib-release-probe/"
-          for variant in default probe release-probe; do
-            cargo run --locked -p shesh-ffi --features cli --bin uniffi-bindgen -- \
-              generate "${out}/lib-${variant}/libshesh_ffi.so" \
-              --language kotlin --no-format --out-dir "${out}/${variant}"
-          done
+          generate target/release/libshesh_ffi.so release-probe
 
       - name: Check the Kotlin bindings
         run: |
           set -euo pipefail
           out="${RUNNER_TEMP}/bindings"
           probe='fun `probePanic`('
-          grep -rqE '^open class Core\b' "${out}/default" \
-            || { echo "::error::The default bindings have no Core class"; exit 1; }
-          grep -rqE '^public interface Http \{' "${out}/default" \
-            || { echo "::error::The default bindings have no Http interface"; exit 1; }
+          for variant in default probe release-probe; do
+            grep -rqE '^open class Core\b' "${out}/${variant}" \
+              || { echo "::error::The ${variant} bindings have no Core class"; exit 1; }
+            grep -rqE '^public interface Http \{' "${out}/${variant}" \
+              || { echo "::error::The ${variant} bindings have no Http interface"; exit 1; }
+          done
           if grep -rqF "${probe}" "${out}/default"; then
             echo "::error::The default bindings expose the panic probe"; exit 1
           fi
