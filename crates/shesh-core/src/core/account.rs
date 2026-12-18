@@ -2370,6 +2370,7 @@ mod tests {
             if bearer == format!("Bearer {old}") {
                 return Ok(plain(401, r#"{"detail":"invalid_token"}"#));
             }
+            assert_eq!(bearer, format!("Bearer {answer_fresh}"));
             Ok(wire.sealed(req, 200, &json!({})))
         });
 
