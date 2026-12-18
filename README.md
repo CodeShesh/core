@@ -14,6 +14,7 @@ Code Shesh is a two-factor authentication hub. Its apps keep your codes in an en
 - Verification of the signed organization policy, with protection against a policy being rolled back.
 - The sealed transport that protects codes on their way to and from the account.
 - The rules that merge the account's codes with the codes on the device.
+- Kotlin bindings for the Android app, generated with UniFFI.
 
 ## Installation
 
@@ -25,6 +26,8 @@ shesh-core = { git = "https://github.com/CodeShesh/core", rev = "<commit>" }
 ```
 
 Each app keeps its own `Cargo.lock`, so it never builds against core code that was not reviewed for it.
+
+The Android app builds the `shesh-ffi` crate from the same commit with `cargo-ndk` and generates its Kotlin bindings with the crate's `uniffi-bindgen` binary. `AGENTS.md` lists the commands.
 
 ## Common questions
 
@@ -50,6 +53,7 @@ Privately, as [SECURITY.md](SECURITY.md) explains.
 <summary>Stack</summary>
 
 - Rust (the release in `rust-toolchain.toml`), one Cargo workspace.
+- UniFFI for the Kotlin bindings, built for Android with the Android NDK and `cargo-ndk`.
 - Cryptography from the RustCrypto crates (`argon2`, `aes-gcm`, `scrypt`, `p256`, `hkdf`, `hmac`, `sha1`, `sha2`) and `ed25519-dalek`.
 - QR reading with `image` and `rqrr`.
 - Import compatibility checks in Node.js, against a copy of the import parsers the Code Shesh website uses.

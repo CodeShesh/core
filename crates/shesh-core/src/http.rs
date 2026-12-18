@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpHeader {
     pub name: String,
@@ -22,6 +23,7 @@ fn find_header<'a>(headers: &'a [HttpHeader], name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub method: String,
@@ -36,6 +38,7 @@ impl HttpRequest {
     }
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
@@ -49,6 +52,7 @@ impl HttpResponse {
     }
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Error))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum HttpError {
     #[error("cancelled")]
@@ -57,8 +61,16 @@ pub enum HttpError {
     Unreachable,
 }
 
+#[cfg_attr(feature = "ffi", uniffi::export(with_foreign))]
 pub trait Http: Send + Sync {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError>;
+}
+
+#[cfg(feature = "ffi")]
+impl From<uniffi::UnexpectedUniFFICallbackError> for HttpError {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        HttpError::Unreachable
+    }
 }
 
 #[cfg(test)]

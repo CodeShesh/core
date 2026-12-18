@@ -47,6 +47,11 @@ jobs:
       - name: Lint the Rust crates
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # The workspace build turns on shesh-core's `ffi` feature for shesh-ffi;
+      # this builds the core the way the desktop app does, without it.
+      - name: Lint the core without the foreign bindings
+        run: cargo clippy --locked --all-targets -p shesh-core -- -D warnings
+
       - name: Run the Rust tests
         run: cargo test --locked
 
@@ -59,6 +64,83 @@ jobs:
       - name: Run the import compatibility checks
         if: runner.os == 'Linux'
         run: node tests-js/run.js
+
+  android:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 'r29'
+      # The SHA-256 of android-ndk-r29-linux.zip. Google's repository2-1.xml
+      # publishes only its SHA-1 (87e2bb7e9be5d6a1c6cdf5ec40dd4e0c6d07c30b) and
+      # size (783549481 bytes); this was computed from a download that matched both.
+      NDK_SHA256: '4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf'
+      CARGO_NDK_VERSION: '4.1.2'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Installs the release that rust-toolchain.toml names.
+      - name: Install the Rust toolchain and the Android targets
+        run: >
+          rustup toolchain install &&
+          rustup target add aarch64-linux-android x86_64-linux-android &&
+          rustc --version && cargo --version
+
+      - name: Install the Android NDK
+        run: |
+          set -euo pipefail
+          archive="android-ndk-${NDK_VERSION}-linux.zip"
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/${archive}" \
+            "https://dl.google.com/android/repository/${archive}"
+          echo "${NDK_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check --strict
+          unzip -q "${RUNNER_TEMP}/${archive}" -d "${RUNNER_TEMP}"
+          echo "ANDROID_NDK_HOME=${RUNNER_TEMP}/android-ndk-${NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      # Cargo checks the crate against the crates.io index checksum and builds
+      # it with the crate's own lockfile.
+      - name: Install cargo-ndk
+        run: cargo install --locked cargo-ndk --version "${CARGO_NDK_VERSION}"
+
+      - name: Build the Android libraries
+        run: cargo ndk -t arm64-v8a -t x86_64 build --release --locked --lib -p shesh-ffi
+
+      # The generator runs right after each library build, because a build with
+      # other features overwrites the same file in target/.
+      - name: Generate the Kotlin bindings
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/bindings"
+          cargo build --locked -p shesh-ffi --features cli --bin uniffi-bindgen
+          generate() {
+            target/debug/uniffi-bindgen generate "$1" \
+              --language kotlin --no-format --out-dir "${out}/$2"
+          }
+          cargo build --locked -p shesh-ffi
+          generate target/debug/libshesh_ffi.so default
+          cargo build --locked -p shesh-ffi --features panic-probe
+          generate target/debug/libshesh_ffi.so probe
+          cargo build --locked --release -p shesh-ffi --features panic-probe
+          generate target/release/libshesh_ffi.so release-probe
+
+      - name: Check the Kotlin bindings
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/bindings"
+          probe='fun `probePanic`('
+          for variant in default probe release-probe; do
+            grep -rqE '^open class Core\b' "${out}/${variant}" \
+              || { echo "::error::The ${variant} bindings have no Core class"; exit 1; }
+            grep -rqE '^public interface Http \{' "${out}/${variant}" \
+              || { echo "::error::The ${variant} bindings have no Http interface"; exit 1; }
+          done
+          if grep -rqF "${probe}" "${out}/default"; then
+            echo "::error::The default bindings expose the panic probe"; exit 1
+          fi
+          grep -rqF "${probe}" "${out}/probe" \
+            || { echo "::error::The panic-probe bindings have no probe function"; exit 1; }
+          if grep -rqF "${probe}" "${out}/release-probe"; then
+            echo "::error::A release build with panic-probe exposes the probe"; exit 1
+          fi
 
   deny:
     runs-on: ubuntu-latest

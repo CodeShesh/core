@@ -29,6 +29,7 @@ pub(crate) const SERVER_CHECK_ERR: &str = "server_check_required_by_org";
 
 const CONFIG_FETCH_ERR: &str = "config_fetch_failed";
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 #[derive(Clone, PartialEq, Eq)]
 pub enum Reauth {
     Password(String),

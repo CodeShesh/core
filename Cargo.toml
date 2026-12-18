@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/shesh-core"]
+members = ["crates/shesh-core", "crates/shesh-ffi"]
 resolver = "2"
 
 # scrypt is meant to be expensive, and an unoptimized scrypt is expensive enough
@@ -15,3 +15,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+
+# UniFFI turns a panic inside an exported function into an error for the app
+# only when the panic unwinds; with `abort` the whole app process would die.
+[profile.release]
+panic = "unwind"

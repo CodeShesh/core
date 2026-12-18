@@ -8,24 +8,27 @@ The import code and its test files name other authenticator apps (Aegis, 2FAS, a
 
 ## Rust crates
 
-`Cargo.lock` holds 137 crates from crates.io, the test-only ones included. Each crate keeps its own licence; the licence texts ship with each crate's source on crates.io.
+`Cargo.lock` holds 192 crates from crates.io, the test-only and build-tool ones included. Each crate keeps its own licence; the licence texts ship with each crate's source on crates.io.
 
 Licences, as each crate declares them:
 
 | Crates | Licence expression |
 | ---: | --- |
-| 73 | `MIT OR Apache-2.0` |
-| 29 | `Apache-2.0 OR MIT` |
-| 7 | `MIT/Apache-2.0` |
-| 6 | `MIT` |
+| 100 | `MIT OR Apache-2.0` |
+| 31 | `Apache-2.0 OR MIT` |
+| 17 | `MIT` |
+| 9 | `MIT/Apache-2.0` |
+| 9 | `MPL-2.0` |
+| 4 | `Unlicense OR MIT` |
 | 3 | `BSD-3-Clause` |
 | 3 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
-| 2 | `Unlicense OR MIT` |
 | 2 | `BSD-3-Clause OR Apache-2.0` |
 | 2 | `BSD-2-Clause OR Apache-2.0 OR MIT` |
 | 2 | `MIT OR Apache-2.0 OR Zlib` |
 | 1 | `0BSD OR MIT OR Apache-2.0` |
 | 1 | `Zlib OR Apache-2.0 OR MIT` |
+| 1 | `Apache-2.0` |
+| 1 | `Apache-2.0 WITH LLVM-exception` |
 | 1 | `MIT OR Apache-2.0 OR BSD-1-Clause` |
 | 1 | `Zlib` |
 | 1 | `MIT OR Zlib OR Apache-2.0` |
@@ -34,3 +37,16 @@ Licences, as each crate declares them:
 | 1 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
 
 `deny.toml` lists the licences allowed, and CI fails when a crate brings another one.
+
+## UniFFI (MPL-2.0)
+
+The Android library (`shesh-ffi`) is built with these UniFFI crates, version 0.33.0, which are licensed under the Mozilla Public License 2.0:
+
+- `uniffi`
+- `uniffi_core`
+- `uniffi_macros`
+- `uniffi_internal_macros`
+- `uniffi_meta`
+- `uniffi_pipeline`
+
+They are used unmodified. Their source code is available at https://github.com/mozilla/uniffi-rs (tag `v0.33.0`) and on crates.io, and the licence text is at https://mozilla.org/MPL/2.0/. The crates `uniffi_bindgen`, `uniffi_parse_rs` and `uniffi_udl`, under the same licence, only generate the Kotlin bindings and are not part of the library.
