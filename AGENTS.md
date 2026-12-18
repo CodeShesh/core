@@ -4,7 +4,7 @@ Orientation for an AI agent working in this repository. Read it before your firs
 
 ## What this is
 
-The shared Rust core of the Code Shesh apps: the encrypted vault, TOTP, QR reading, import and export, signed organization policy, the sealed sync transport and the sync merge rules. The desktop app ([CodeShesh/desktop](https://github.com/CodeShesh/desktop)) and the Android app depend on it as a Cargo git dependency pinned to a commit. Real users' vaults are read and written by this code, so assume every change reaches somebody.
+The shared Rust core of the Code Shesh apps: the encrypted vault, TOTP, QR reading, import and export, signed organization policy, the sealed sync transport and the sync merge rules. The desktop app ([CodeShesh/desktop](https://github.com/CodeShesh/desktop)) and the Android app are meant to depend on it as a Cargo git dependency pinned to a commit. Until the desktop app moves over, it keeps its own copy of this code. Real users' vaults are read and written by this code, so assume every change reaches somebody.
 
 The server and the website live in other repositories. This repository is public. Its source is readable by anyone, but it is not open source: see `LICENSE`.
 
@@ -26,7 +26,7 @@ cargo deny --locked check
 
 `node tests-js/run.js` builds and runs the `aegis_crosscheck` example, so it needs the Rust toolchain too. `node tests-js/run.js --update` rewrites `expected-site.json` from the fixtures; review the diff before you commit it.
 
-CI runs the same commands on Linux and Windows (`.github/workflows/ci.yml`), plus a gitleaks scan of the whole history (`.github/workflows/gitleaks.yml`).
+CI (`.github/workflows/ci.yml`) runs clippy and the tests on Linux and Windows, and the format check, `run.js` and `cargo deny` on Linux only. `.github/workflows/gitleaks.yml` scans the whole history with gitleaks.
 
 ## Hard rules
 
@@ -36,7 +36,7 @@ Breaking one is a defect.
 2. **No AI attribution anywhere**: not in commit messages, pull request text, code comments or issue comments.
 3. **Errors are `snake_case` codes, never sentences.** The apps translate them.
 4. **Test data uses fake domains only**: `example.com`, `.test`, `.invalid`. Never a real person's name, email address, user name, home folder or network address.
-5. **No working secret in a tracked file.** A password, PIN or key that a test needs is random for each run (see `random_password` in the Aegis tests, `generate_keypair` in the transport tests and the per-run signing keys in the policy tests). Encrypted fixtures are made at run time too: `run.js` and the `aegis_crosscheck` example encrypt with fresh passwords and open each other's output. The only secret-shaped values in the tree are the published example TOTP seeds of the import fixtures, allowlisted in `.gitleaks.toml` by exact value, never by path. A value that was ever committed is public forever, even after it is removed.
+5. **No working secret in a tracked file.** A password, PIN or key that a test needs is random for each run (see `random_password` in the Aegis tests, `generate_keypair` in the transport tests and the per-run signing keys in the policy tests). Encrypted fixtures are made at run time too: `run.js` and the `aegis_crosscheck` example encrypt with fresh passwords and open each other's output. The only secret-shaped values in the tree are the published example TOTP seeds of the import fixtures. The few that gitleaks flags are allowlisted in `.gitleaks.toml` by exact value, never by path. A value that was ever committed is public forever, even after it is removed.
 6. **No comments in code.** Make the code explain itself through names, structure and types. Configuration files may explain a setting.
 
 ## Public repository rules

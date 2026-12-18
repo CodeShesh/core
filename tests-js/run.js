@@ -498,12 +498,13 @@ async function checkEncryptedVault() {
   if (appVault !== null) {
     check("encrypted detection", P.isAegisEncryptedVault(appVault), "the Rust export was not recognised");
     let appPlaintext = null;
+    let openFailure = "opened to something other than text";
     try {
       appPlaintext = await P.decryptAegisVault(appVault, appPassword);
     } catch (err) {
-      check("Rust export", false, "would not open here: " + err.message);
+      openFailure = "would not open here: " + err.message;
     }
-    if (appPlaintext !== null) {
+    if (check("Rust export", typeof appPlaintext === "string", openFailure)) {
       check(
         "Rust export",
         appPlaintext === siteDb,

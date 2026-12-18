@@ -2,7 +2,7 @@
 
 The shared engine behind the Code Shesh apps: the encrypted vault, one-time codes, import and export, and sync with your Code Shesh account.
 
-Code Shesh is a two-factor authentication hub. Its desktop and Android apps keep your codes in an encrypted vault on the device and can sync them with your Code Shesh account. This repository holds the part both apps share, written once in Rust, so they read the same vault, produce the same codes and follow the same rules.
+Code Shesh is a two-factor authentication hub. Its apps keep your codes in an encrypted vault on the device and can sync them with your Code Shesh account. This repository holds the part the desktop and Android apps are meant to share, written once in Rust, so they read the same vault, produce the same codes and follow the same rules.
 
 ## Main features
 

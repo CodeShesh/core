@@ -16,7 +16,7 @@ We answer as soon as we can, keep you updated while we work on a fix, and credit
 
 ## Supported versions
 
-The apps pin a commit of this repository. A fix lands on `main` and reaches users through a new release of each app that uses it. Only the latest release of each app gets security fixes.
+An app that uses the core pins a commit of this repository. A fix lands on `main` and reaches users through a new release of each app that uses it. Only the latest release of each app gets security fixes.
 
 ## Scope
 

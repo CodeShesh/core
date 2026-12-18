@@ -3,9 +3,8 @@ name = "shesh-core"
 version = "0.1.0"
 description = "The shared engine of the Code Shesh apps: encrypted vault, one-time codes, import and export, signed organization policy and account sync"
 edition = "2021"
-# Raised from 1.77 by aes-gcm 0.11 (and its aead/crypto-common 0.2 stack), then
-# from 1.85 by zip 9 in the desktop app this crate comes from.
-rust-version = "1.88"
+# The highest rust-version among the locked dependencies (uuid 1.29).
+rust-version = "1.89"
 publish = false
 
 [lib]
