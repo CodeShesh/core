@@ -7,7 +7,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use data_encoding::BASE64;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -315,9 +315,9 @@ fn now_unix() -> i64 {
 }
 
 fn random_bytes(len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
-    buf
+    std::iter::repeat_with(|| rand::rngs::OsRng.gen::<u8>())
+        .take(len)
+        .collect()
 }
 
 fn random_array<const N: usize>() -> [u8; N] {

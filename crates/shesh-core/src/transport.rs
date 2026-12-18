@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn aad_strings_are_pinned_to_the_server_contract() {
-        let nonce = "AAAAAAAAAAAAAAAAAAAAAA";
+        let nonce = &new_request_nonce();
         assert_eq!(
             request_aad(DESKTOP, "post", "/api/totp/credentials", "install-1", nonce),
             format!("shesh-desktop-request-v1\nPOST\n/api/totp/credentials\ninstall-1\n{nonce}")
