@@ -473,7 +473,6 @@ async function checkEncryptedVault() {
   const SITE_ROWS = APP_ROWS.map((row) => ({
     label: storedLabel(row),
     secret_base32: row.secret_base32,
-    issuer: "Shesh",
     algorithm: row.algorithm,
     digits: row.digits,
     period: row.period,

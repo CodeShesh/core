@@ -20,4 +20,4 @@ An app that uses the core pins a commit of this repository. A fix lands on `main
 
 ## Scope
 
-This repository holds the code that the Code Shesh apps share: the vault, the codes, import and export, policy verification and the sync transport. A vulnerability in a Code Shesh app, the website or the server can be reported the same way, in the repository of that app or here.
+This repository holds the shared core of the Code Shesh apps: the vault, the codes, import and export, policy verification and the sync transport. A vulnerability in a Code Shesh app, the website or the server can be reported the same way, in the repository of that app or here.
