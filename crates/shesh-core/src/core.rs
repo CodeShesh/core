@@ -17,7 +17,7 @@ use crate::host::HostConfig;
 use crate::http::{Http, HttpError};
 use crate::install::InstallState;
 use crate::totp;
-use crate::vault::{server_name_key, Credential, PendingEdits, Vault, VaultError};
+use crate::vault::{reached_disk, server_name_key, Credential, PendingEdits, Vault, VaultError};
 
 const MIN_PASSWORD_LEN: usize = 8;
 const DEFAULT_ALGORITHM: &str = crate::portable::DEFAULT_ALGORITHM;
@@ -148,12 +148,6 @@ fn is_image_name(file_name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn reached_disk(saved: &Result<(), VaultError>) -> bool {
-    saved
-        .as_ref()
-        .map_or_else(VaultError::after_commit, |()| true)
-}
-
 fn text_of(bytes: Vec<u8>) -> Result<String, CoreError> {
     String::from_utf8(bytes).map_err(|_| "io_error".into())
 }
@@ -227,6 +221,13 @@ impl Core {
             return Err("password_too_short".into());
         }
         let mut state = self.lock_state()?;
+        if self
+            .vault_path
+            .try_exists()
+            .map_err(|e| map_vault_err(VaultError::Io(e)))?
+        {
+            return Err("vault_exists".into());
+        }
         let install = self.resolve_install(&mut state)?;
         let vault = Vault::new_unsaved(&self.vault_path, &master_password, Some(install))
             .map_err(map_vault_err)?;
@@ -843,10 +844,9 @@ impl Core {
     }
 
     fn store_install(&self, state: &mut State, next: InstallState) -> Result<(), CoreError> {
-        let written = if self.vault_path.exists() {
-            crate::vault::write_install_header(&self.vault_path, &next)
-        } else {
-            Ok(())
+        let written = match crate::vault::write_install_header(&self.vault_path, &next) {
+            Err(VaultError::FileNotFound) => Ok(()),
+            written => written,
         };
         if reached_disk(&written) {
             state.install = Some(next);
@@ -1565,6 +1565,10 @@ mod tests {
         Uuid::new_v4().to_string()
     }
 
+    fn too_short() -> String {
+        password()[..MIN_PASSWORD_LEN - 1].to_string()
+    }
+
     fn secret() -> String {
         data_encoding::BASE32_NOPAD.encode(&rand::random::<[u8; 10]>())
     }
@@ -1636,10 +1640,7 @@ mod tests {
     fn create_unlock_and_lock_move_the_unlock_generation() {
         let dir = tempfile::tempdir().unwrap();
         let core = core_in(dir.path());
-        assert_eq!(
-            code(core.vault_create("short".into())),
-            "password_too_short"
-        );
+        assert_eq!(code(core.vault_create(too_short())), "password_too_short");
         assert_eq!(code(core.vault_unlock(password())), "vault_not_found");
         assert_eq!(core.unlock_generation().unwrap(), 0);
 
@@ -1699,7 +1700,7 @@ mod tests {
         let new_password = Uuid::new_v4().to_string();
 
         assert_eq!(
-            code(core.change_master_password(Reauth::Password(password.clone()), "short".into())),
+            code(core.change_master_password(Reauth::Password(password.clone()), too_short())),
             "password_too_short"
         );
         assert_eq!(
@@ -1855,6 +1856,38 @@ mod tests {
 
         let made = core.install_state().unwrap();
         assert_eq!(core_in(dir.path()).install_state().unwrap(), made);
+    }
+
+    #[test]
+    fn creating_over_an_existing_vault_changes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shesh.vault");
+        let bak = dir.path().join("shesh.vault.bak");
+        Vault::create(&path, &password()).unwrap();
+        let vault_bytes = std::fs::read(&path).unwrap();
+        let bak_bytes = std::fs::read(&bak).unwrap();
+
+        let core = core_in(dir.path());
+        assert_eq!(code(core.vault_create(password())), "vault_exists");
+        assert!(!core.vault_status().unwrap().unlocked);
+        assert_eq!(std::fs::read(&path).unwrap(), vault_bytes);
+        assert_eq!(std::fs::read(&bak).unwrap(), bak_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_data_dir_is_an_error_not_a_missing_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("data");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        let core = core_in(&not_a_dir);
+        assert_eq!(code(core.install_state()), "io_error");
+        assert_eq!(
+            code(core.update_install_state(InstallState::default())),
+            "io_error"
+        );
+        assert_eq!(code(core.vault_create(password())), "io_error");
+        assert_eq!(code(core.install_state()), "io_error");
     }
 
     #[test]

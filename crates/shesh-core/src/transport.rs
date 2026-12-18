@@ -346,7 +346,7 @@ mod tests {
             "/api/v1/desktop/sync",
             200,
             "install-1",
-            "n",
+            &new_request_nonce(),
         );
         let envelope = server_seal_response(
             DESKTOP,

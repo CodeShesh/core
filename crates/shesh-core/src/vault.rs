@@ -61,6 +61,12 @@ impl VaultError {
     }
 }
 
+pub(crate) fn reached_disk(saved: &Result<(), VaultError>) -> bool {
+    saved
+        .as_ref()
+        .map_or_else(VaultError::after_commit, |()| true)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Credential {
     pub id: Uuid,
@@ -909,10 +915,7 @@ impl Vault {
         next.kdf.salt = salt;
         next.key = key;
         let saved = next.save();
-        if saved
-            .as_ref()
-            .map_or_else(VaultError::after_commit, |()| true)
-        {
+        if reached_disk(&saved) {
             *self = next;
         }
         saved
