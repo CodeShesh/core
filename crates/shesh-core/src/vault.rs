@@ -93,6 +93,49 @@ pub struct Credential {
     pub server_revision: Option<i64>,
     #[serde(default)]
     pub pending: PendingEdits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_attempt: Option<CreateAttempt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateAttempt {
+    pub client_reference: String,
+    #[serde(default)]
+    pub sent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateState<'a> {
+    NotSent,
+    SentUnknown { client_reference: &'a str },
+    Confirmed,
+}
+
+impl Credential {
+    pub fn create_state(&self) -> CreateState<'_> {
+        match (&self.server_id, &self.create_attempt) {
+            (Some(_), _) => CreateState::Confirmed,
+            (None, Some(attempt)) if attempt.sent => CreateState::SentUnknown {
+                client_reference: &attempt.client_reference,
+            },
+            (None, _) => CreateState::NotSent,
+        }
+    }
+
+    pub fn mark_create_sent(&mut self) -> &str {
+        let attempt = self.create_attempt.get_or_insert_with(|| CreateAttempt {
+            client_reference: Uuid::new_v4().to_string(),
+            sent: false,
+        });
+        attempt.sent = true;
+        &attempt.client_reference
+    }
+
+    pub fn client_reference(&self) -> Option<&str> {
+        self.create_attempt
+            .as_ref()
+            .map(|attempt| attempt.client_reference.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -211,6 +254,52 @@ pub struct Meta {
     pub transport_server_public_key: Option<String>,
     #[serde(default)]
     pub server_denied: bool,
+    #[serde(default)]
+    pub pending_link: Option<PendingLink>,
+    #[serde(default)]
+    pub org_access: Option<String>,
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub policy_in_last_answer: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingLink {
+    pub server_url: String,
+    pub token: String,
+    pub started_at: i64,
+    pub install_id: String,
+    pub transport_private_key: String,
+    pub transport_public_key: String,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub transport_server_public_key: Option<String>,
+    #[serde(default)]
+    pub expected_user_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+pub fn grants_org_access(
+    policy: Option<&crate::policy::StoredClientPolicy>,
+    org_access: Option<&str>,
+    organization_id: Option<&str>,
+    policy_in_last_answer: bool,
+) -> bool {
+    let Some(payload) = crate::policy::valid_payload(policy) else {
+        return false;
+    };
+    org_access == Some(crate::policy::ORG_ACCESS_ACTIVE)
+        && match organization_id {
+            Some(org_id) => payload.org_id == org_id,
+            None => policy_in_last_answer,
+        }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -589,6 +678,10 @@ impl Vault {
                 transport_public_key: None,
                 transport_server_public_key: None,
                 server_denied: false,
+                pending_link: None,
+                org_access: None,
+                organization_id: None,
+                policy_in_last_answer: false,
             },
         };
 
@@ -1017,6 +1110,32 @@ impl Vault {
         )
     }
 
+    pub fn org_access_granted(&self) -> bool {
+        let meta = &self.data.meta;
+        grants_org_access(
+            self.client_policy(),
+            meta.org_access.as_deref(),
+            meta.organization_id.as_deref(),
+            meta.policy_in_last_answer,
+        )
+    }
+
+    pub fn org_material_usable(&self, now: i64) -> bool {
+        self.org_access_granted() && !self.codes_locked(now)
+    }
+
+    pub fn set_org_access(
+        &mut self,
+        org_access: Option<String>,
+        organization_id: Option<String>,
+        policy_in_last_answer: bool,
+    ) {
+        self.data.meta.org_access = org_access;
+        self.data.meta.organization_id = organization_id;
+        self.data.meta.policy_in_last_answer = policy_in_last_answer;
+        self.touch(now_unix());
+    }
+
     pub fn autolock_minutes(&self) -> i64 {
         crate::policy::effective_autolock(self.client_policy(), self.data.meta.autolock_minutes)
     }
@@ -1076,6 +1195,9 @@ impl Vault {
         self.data.meta.transport_private_key = None;
         self.data.meta.transport_public_key = None;
         self.data.meta.transport_server_public_key = None;
+        self.data.meta.org_access = None;
+        self.data.meta.organization_id = None;
+        self.data.meta.policy_in_last_answer = false;
         self.touch(now_unix());
     }
 
@@ -1104,6 +1226,15 @@ impl Vault {
 
     pub fn set_transport_server_public_key(&mut self, key: String) {
         self.data.meta.transport_server_public_key = Some(key);
+        self.touch(now_unix());
+    }
+
+    pub fn pending_link(&self) -> Option<&PendingLink> {
+        self.data.meta.pending_link.as_ref()
+    }
+
+    pub fn set_pending_link(&mut self, pending: Option<PendingLink>) {
+        self.data.meta.pending_link = pending;
         self.touch(now_unix());
     }
 
@@ -1136,6 +1267,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         }
     }
 
@@ -2439,9 +2571,29 @@ mod tests {
         let secret = random_secret();
         let token = Uuid::new_v4().to_string();
         let credential_id = Uuid::new_v4();
+        let unsent_id = Uuid::new_v4();
         let folder_id = Uuid::new_v4();
         let plaintext = serde_json::json!({
             "credentials": [{
+                "id": unsent_id,
+                "label": "Never sent",
+                "account": null,
+                "secret_base32": random_secret(),
+                "algorithm": "SHA1",
+                "digits": 6,
+                "period": 30,
+                "folder_ids": [],
+                "logo": null,
+                "server_id": null,
+                "created_at": 1_700_000_000,
+                "updated_at": 1_700_000_100,
+                "deleted": false,
+                "is_shared": false,
+                "shared_by": null,
+                "collection_ids": [],
+                "server_revision": null,
+                "pending": {"identity": false, "folders": false, "totp": false}
+            }, {
                 "id": credential_id,
                 "label": "Example",
                 "account": "user@example.com",
@@ -2499,6 +2651,11 @@ mod tests {
         assert_eq!(c.secret_base32, secret);
         assert_eq!(c.folder_ids, vec![folder_id]);
         assert!(c.pending.folders);
+        assert_eq!(c.create_state(), CreateState::Confirmed);
+        assert_eq!(
+            v.get_credential(unsent_id).unwrap().create_state(),
+            CreateState::NotSent
+        );
         assert_eq!(v.access_token(), Some(token.as_str()));
         assert_eq!(v.autolock_minutes(), 15);
 
@@ -2506,7 +2663,11 @@ mod tests {
         v.save().unwrap();
 
         let reopened = Vault::unlock(&path, &password).unwrap();
-        assert_eq!(reopened.list_credentials().len(), 2);
+        assert_eq!(reopened.list_credentials().len(), 3);
+        assert_eq!(
+            reopened.get_credential(unsent_id).unwrap().create_state(),
+            CreateState::NotSent
+        );
         assert_eq!(
             reopened
                 .get_credential(credential_id)

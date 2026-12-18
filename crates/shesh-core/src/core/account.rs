@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -9,12 +10,14 @@ use crate::api::{
     HttpErr, TransportCtx, DEFAULT_SERVER_URL, LIMIT_ERR, TRANSPORT_ERR,
 };
 use crate::dto::{
-    AccountUnlinkedDto, LinkDisconnectedDto, LinkPollDto, LinkStartDto, LinkStatusDto, SyncReport,
+    AccountUnlinkedDto, LinkDisconnectedDto, LinkPollDto, LinkStartDto, LinkStatusDto,
+    PendingLinkDto, SyncReport,
 };
-use crate::error::CoreError;
-use crate::http::{Http, HttpError, HttpHeader};
+use crate::error::{map_vault_err, CoreError};
+use crate::http::{Http, HttpError, HttpHeader, HttpRequest, HttpResponse};
+use crate::policy::StoredClientPolicy;
 use crate::sync::{self, CredentialPush, FolderPush, NetGate, NetHealth, SyncPullResponse};
-use crate::vault::{Credential, PendingEdits};
+use crate::vault::{reached_disk, Credential, PendingEdits, PendingLink, Vault};
 
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
@@ -23,6 +26,20 @@ const UPDATE_REQUIRED_ERR: &str = "app_update_required";
 const ACCOUNT_DENIED_ERR: &str = "account_access_denied";
 
 pub(super) const CANCELLED_ERR: &str = "cancelled";
+
+const SKIPPED_ERR: &str = "operation_skipped";
+
+const LINK_IN_PROGRESS_ERR: &str = "link_in_progress";
+
+const LINK_EXPIRED_ERR: &str = "link_expired";
+
+const LINK_ACCOUNT_MISMATCH_ERR: &str = "link_account_mismatch";
+
+const LINK_ACCOUNT_UNKNOWN_ERR: &str = "link_account_unknown";
+
+const NETWORK_ERR: &str = "network_error";
+
+const PENDING_LINK_WINDOW_SECONDS: i64 = 900;
 
 const ME_ROUTE: &str = "/api/users/me";
 
@@ -33,18 +50,6 @@ const FOLDERS_ROUTE: &str = "/api/totp/folders";
 const CREDENTIALS_ROUTE: &str = "/api/totp/credentials";
 
 const HEARTBEAT_MIN_GAP_SECONDS: u64 = 90;
-
-pub(super) struct PendingLink {
-    server_url: String,
-    token: String,
-    access_token: Option<String>,
-    email: Option<String>,
-    language: Option<String>,
-    install_id: String,
-    transport_private_key: String,
-    transport_public_key: String,
-    transport_server_public_key: Option<String>,
-}
 
 #[derive(Default)]
 pub(super) struct NetState {
@@ -86,6 +91,171 @@ fn mark_server_contact(state: &mut State) {
 fn require_relink(state: &mut State) -> String {
     state.needs_reauth = true;
     "reauth_required".to_string()
+}
+
+#[derive(Clone, PartialEq)]
+struct Stamp {
+    unlock_generation: u64,
+    link_epoch: u64,
+    denials: u64,
+    link: Option<sync::LinkIdentity>,
+}
+
+impl State {
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            unlock_generation: self.unlock_generation,
+            link_epoch: self.link_epoch,
+            denials: self.denials,
+            link: self
+                .vault
+                .as_ref()
+                .and_then(|v| sync::link_identity(v.data())),
+        }
+    }
+
+    pub(super) fn bump_link_epoch(&mut self) {
+        self.link_epoch += 1;
+    }
+}
+
+struct Operation<'a> {
+    core: &'a Core,
+    http: &'a dyn Http,
+    stamp: Mutex<Stamp>,
+}
+
+impl<'a> Operation<'a> {
+    fn new(core: &'a Core, http: &'a dyn Http, state: &State) -> Self {
+        Operation {
+            core,
+            http,
+            stamp: Mutex::new(state.stamp()),
+        }
+    }
+
+    fn rebase(&self, state: &State) {
+        if let Ok(mut stamp) = self.stamp.lock() {
+            *stamp = state.stamp();
+        }
+    }
+
+    fn current_state(&self) -> Result<MutexGuard<'a, State>, CoreError> {
+        let state = self.core.lock_state()?;
+        let current = self.stamp.lock().is_ok_and(|stamp| *stamp == state.stamp());
+        if current {
+            Ok(state)
+        } else {
+            Err(SKIPPED_ERR.into())
+        }
+    }
+
+    fn same_link(&self, state: &State) -> bool {
+        self.stamp.lock().is_ok_and(|stamp| {
+            stamp.link_epoch == state.link_epoch
+                && stamp.link.is_some()
+                && stamp.link == state.stamp().link
+        })
+    }
+
+    fn ensure_current(&self) -> Result<(), CoreError> {
+        self.current_state().map(drop)
+    }
+
+    fn cancelled(&self) -> CoreError {
+        match self.ensure_current() {
+            Ok(()) => CANCELLED_ERR.into(),
+            Err(skipped) => skipped,
+        }
+    }
+}
+
+impl Http for Operation<'_> {
+    fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        if self.ensure_current().is_err() {
+            return Err(HttpError::Cancelled);
+        }
+        self.http.send(request)
+    }
+}
+
+enum Restriction {
+    Unlinked,
+    Denied,
+    OrgRevoked(Vec<String>),
+    OrgWithdrawn(sync::OrgWithdrawal),
+    OrgUnverified,
+}
+
+impl Restriction {
+    fn apply(&self, vault: &mut Vault, now: i64) -> sync::OrgWipe {
+        match self {
+            Restriction::Unlinked => {
+                sync::wipe_account_data(vault.data_mut(), now);
+                sync::OrgWipe::default()
+            }
+            Restriction::Denied => {
+                vault.set_server_denied(true);
+                sync::wipe_org_material(vault.data_mut(), now, &[])
+            }
+            Restriction::OrgRevoked(kept) => {
+                let removed = sync::wipe_org_material(vault.data_mut(), now, kept);
+                vault.set_org_access(Some(sync::ORG_ACCESS_REVOKED.to_string()), None, false);
+                removed
+            }
+            Restriction::OrgWithdrawn(withdrawal) => {
+                sync::wipe_withdrawn_org_material(vault.data_mut(), now, withdrawal)
+            }
+            Restriction::OrgUnverified => {
+                vault.set_org_access(None, None, false);
+                sync::OrgWipe::default()
+            }
+        }
+    }
+}
+
+pub(super) struct PendingRestriction {
+    link: Option<sync::LinkIdentity>,
+    restriction: Restriction,
+}
+
+pub(super) fn reapply_restrictions(pending: &[PendingRestriction], vault: &mut Vault) -> bool {
+    let now = now_unix() as i64;
+    let mut applied = false;
+    for held in pending {
+        if sync::link_identity(vault.data()) == held.link {
+            held.restriction.apply(vault, now);
+            applied = true;
+        }
+    }
+    applied
+}
+
+fn commit_restricted(
+    state: &mut State,
+    restriction: Restriction,
+    next: Vault,
+) -> Result<(), CoreError> {
+    let link = state
+        .vault
+        .as_ref()
+        .and_then(|v| sync::link_identity(v.data()));
+    state
+        .pending_restrictions
+        .push(PendingRestriction { link, restriction });
+    state.bump_link_epoch();
+    let saved = next.save();
+    state.vault = Some(next);
+    if reached_disk(&saved) {
+        state.pending_restrictions.clear();
+    }
+    saved.map_err(map_vault_err)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RunStop {
+    Cancelled,
+    Relink,
 }
 
 fn vet_link_origin(server_url: Option<String>) -> Result<String, String> {
@@ -195,9 +365,24 @@ fn api_send_json(
     body: Option<&serde_json::Value>,
     tp: &TransportCtx,
 ) -> Result<serde_json::Value, HttpErr> {
+    api_send_json_status(client, server, method, path, token, body, tp).map(|(_, value)| value)
+}
+
+fn api_send_json_status(
+    client: &ApiClient<'_>,
+    server: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&serde_json::Value>,
+    tp: &TransportCtx,
+) -> Result<(u16, serde_json::Value), HttpErr> {
     let (status, text) = api_exchange(client, server, method, path, token, body, tp)?;
     match status {
-        200..=299 => Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)),
+        200..=299 => Ok((
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        )),
         _ => Err(classify_plain(client.kind(), status, &text)),
     }
 }
@@ -249,13 +434,71 @@ fn revoke_this_device(
     }
 }
 
-fn link_snapshot(state: &State) -> Result<(String, String, sync::LinkIdentity), CoreError> {
+fn awaits_answer(pending: &PendingLink) -> bool {
+    pending.access_token.is_none()
+}
+
+fn outlived_its_window(pending: &PendingLink) -> bool {
+    awaits_answer(pending)
+        && (now_unix() as i64).saturating_sub(pending.started_at) >= PENDING_LINK_WINDOW_SECONDS
+}
+
+fn live_pending_link(vault: &Vault) -> Option<&PendingLink> {
+    vault.pending_link().filter(|p| !outlived_its_window(p))
+}
+
+fn link_poll_dto(pending: &PendingLink) -> LinkPollDto {
+    LinkPollDto {
+        connected: !awaits_answer(pending),
+        email: pending.email.clone(),
+        language: pending.language.clone(),
+    }
+}
+
+fn known_user_id(id: Option<&str>) -> Option<&str> {
+    id.filter(|id| !id.is_empty() && !crate::legacy_ids::is_integer_id(id))
+}
+
+fn user_id_of(me: &serde_json::Value) -> Option<String> {
+    known_user_id(me.get("id").and_then(|id| id.as_str())).map(String::from)
+}
+
+fn remember_user_id(next: &mut Vault, me: &serde_json::Value) {
+    if let Some(id) = user_id_of(me) {
+        next.set_linked_user_id(Some(id));
+    }
+}
+
+fn remember_me(state: &mut State, me: &serde_json::Value, with_plan_limit: bool) {
+    let Some(v) = state.vault.as_ref() else {
+        return;
+    };
+    let mut next = v.clone();
+    if with_plan_limit {
+        if let Some(field) = me.get("plan_max_credentials") {
+            next.set_plan_max_credentials(field.as_i64());
+        }
+    }
+    remember_user_id(&mut next, me);
+    if next.data() != v.data() {
+        let _ = commit(state, next);
+    }
+}
+
+fn says_account_mismatch(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|value| value["detail"] == LINK_ACCOUNT_MISMATCH_ERR)
+}
+
+fn link_snapshot(state: &State) -> Result<(String, String), CoreError> {
     let v = state.vault.as_ref().ok_or("locked")?;
-    let link = sync::link_identity(v.data()).ok_or("not_linked")?;
+    if live_pending_link(v).is_some() {
+        return Err(LINK_IN_PROGRESS_ERR.into());
+    }
+    sync::link_identity(v.data()).ok_or("not_linked")?;
     Ok((
         v.server_url().unwrap_or(DEFAULT_SERVER_URL).to_string(),
         v.access_token().unwrap_or_default().to_string(),
-        link,
     ))
 }
 
@@ -277,7 +520,7 @@ enum FolderJob {
 
 enum CredentialJob {
     Create {
-        local_id: uuid::Uuid,
+        client_reference: String,
         payload: serde_json::Value,
         sent: Box<Credential>,
         folders_sent: bool,
@@ -291,6 +534,60 @@ enum CredentialJob {
         local_id: uuid::Uuid,
         server_id: String,
     },
+}
+
+struct CreateAnswer {
+    client_reference: String,
+    outcome: CreateOutcome,
+}
+
+enum CreateOutcome {
+    Created {
+        server_id: String,
+        replayed: bool,
+        sent: Box<Credential>,
+        folders_sent: bool,
+    },
+    InTrash,
+    LimitReached,
+}
+
+impl CreateAnswer {
+    fn settle(self, data: &mut crate::vault::VaultData) {
+        let reference = Some(self.client_reference.as_str());
+        let unsettled = |c: &Credential| c.server_id.is_none() && c.client_reference() == reference;
+        match self.outcome {
+            CreateOutcome::InTrash => data.credentials.retain(|c| !unsettled(c)),
+            CreateOutcome::LimitReached => {
+                if let Some(attempt) = data
+                    .credentials
+                    .iter_mut()
+                    .find(|c| unsettled(c))
+                    .and_then(|c| c.create_attempt.as_mut())
+                {
+                    attempt.sent = false;
+                }
+            }
+            CreateOutcome::Created {
+                server_id,
+                replayed,
+                sent,
+                folders_sent,
+            } => {
+                let holds = if replayed {
+                    sync::ServerHolds::Unknown
+                } else {
+                    sync::ServerHolds::Sent {
+                        snapshot: &sent,
+                        folders_sent,
+                    }
+                };
+                if let Some(c) = data.credentials.iter_mut().find(|c| unsettled(c)) {
+                    sync::settle_create(c, &server_id, holds);
+                }
+            }
+        }
+    }
 }
 
 impl Core {
@@ -331,12 +628,6 @@ impl Core {
         }
     }
 
-    fn with_state(&self, change: impl FnOnce(&mut State)) {
-        if let Ok(mut state) = self.state.lock() {
-            change(&mut state);
-        }
-    }
-
     fn transport_snapshot(&self, state: &mut State) -> Option<TransportCtx> {
         let (device_private_key, server_public_key) = {
             let v = state.vault.as_ref()?;
@@ -360,34 +651,28 @@ impl Core {
         }
     }
 
-    fn apply_account_denied(&self) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if let Some(v) = state.vault.as_ref() {
-            if !crate::policy::requires_server_check(v.client_policy()) {
-                return;
-            }
-            let mut next = v.clone();
-            next.set_server_denied(true);
-            sync::wipe_org_material(next.data_mut(), now_unix() as i64, &[]);
-            let _ = commit(&mut state, next);
+    fn apply_account_denied(&self, op: &Operation) -> Result<(), CoreError> {
+        let mut state = op.current_state()?;
+        state.denials += 1;
+        let v = state.vault.as_ref().ok_or("locked")?;
+        if !crate::policy::requires_server_check(v.client_policy()) {
+            return Ok(());
         }
+        let mut next = v.clone();
+        Restriction::Denied.apply(&mut next, now_unix() as i64);
+        commit_restricted(&mut state, Restriction::Denied, next)
     }
 
     fn persist_refresh(
         &self,
-        link: &sync::LinkIdentity,
+        op: &Operation,
         token: String,
         server_public_key: Option<String>,
-    ) {
-        if let Ok(mut state) = self.lock_state() {
-            if let Some(v) = state
-                .vault
-                .as_ref()
-                .filter(|v| sync::same_link(link, v.data()))
-            {
-                let mut next = v.clone();
+    ) -> Result<(), CoreError> {
+        {
+            let mut state = self.lock_state()?;
+            if op.same_link(&state) {
+                let mut next = state.vault.as_ref().ok_or("locked")?.clone();
                 next.set_access_token(token);
                 if let Some(key) = server_public_key {
                     if next.transport_private_key().is_some() {
@@ -396,42 +681,61 @@ impl Core {
                 }
                 let _ = next.save();
                 state.vault = Some(next);
+                state.needs_reauth = false;
+            }
+        }
+        op.ensure_current()
+    }
+
+    fn apply_remote_unlink(&self, op: &Operation) -> Result<(), CoreError> {
+        let mut state = op.current_state()?;
+        let mut next = state.vault.as_ref().ok_or("locked")?.clone();
+        let stats = sync::wipe_account_data(next.data_mut(), now_unix() as i64);
+        state.needs_reauth = false;
+        state.update_base = None;
+        state.account_unlinked = Some(AccountUnlinkedDto {
+            credentials_removed: stats.credentials_removed as u32,
+            folders_removed: stats.folders_removed as u32,
+            credentials_kept: stats.credentials_kept as u32,
+        });
+        commit_restricted(&mut state, Restriction::Unlinked, next)
+    }
+
+    fn run_failure(
+        &self,
+        op: &Operation,
+        report: &mut SyncReport,
+        failure: HttpErr,
+        failed: Option<&str>,
+    ) -> Result<Option<RunStop>, CoreError> {
+        match failure {
+            HttpErr::Unlinked => self.sync_unlinked(op).map(|_| None),
+            HttpErr::Cancelled => Ok(Some(RunStop::Cancelled)),
+            HttpErr::TransportKeyRequired => {
+                report
+                    .errors
+                    .push(require_relink(&mut *op.current_state()?));
+                Ok(Some(RunStop::Relink))
+            }
+            failure => {
+                if let Some(failed) = failed {
+                    report.offline |= matches!(failure, HttpErr::Transport);
+                    report.errors.push(failed.to_string());
+                }
+                Ok(None)
             }
         }
     }
 
-    fn apply_remote_unlink(&self, link: &sync::LinkIdentity) -> Result<bool, CoreError> {
-        let mut state = self.lock_state()?;
-        let mut next = match state.vault.as_ref() {
-            Some(v) if sync::same_link(link, v.data()) => v.clone(),
-            _ => return Ok(false),
-        };
-        let stats = sync::wipe_account_data(next.data_mut(), now_unix() as i64);
-        commit_then(&mut state, next, |state| {
-            state.needs_reauth = false;
-            state.update_base = None;
-            state.account_unlinked = Some(AccountUnlinkedDto {
-                credentials_removed: stats.credentials_removed as u32,
-                folders_removed: stats.folders_removed as u32,
-                credentials_kept: stats.credentials_kept as u32,
-            });
-        })?;
-        Ok(true)
+    fn sync_unlinked(&self, op: &Operation) -> Result<SyncReport, CoreError> {
+        self.apply_remote_unlink(op)?;
+        Err(self.host.client.unlinked_code().into())
     }
 
-    fn sync_unlinked(&self, link: &sync::LinkIdentity) -> Result<SyncReport, CoreError> {
-        if self.apply_remote_unlink(link)? {
-            Err(self.host.client.unlinked_code().into())
-        } else {
-            Ok(SyncReport::skipped())
-        }
-    }
-
-    fn unlinked_code(&self, link: &sync::LinkIdentity) -> String {
-        match self.apply_remote_unlink(link) {
-            Ok(true) => self.host.client.unlinked_code().to_string(),
-            Ok(false) => "not_linked".to_string(),
-            Err(e) => e.code().to_string(),
+    fn unlinked_code(&self, op: &Operation) -> CoreError {
+        match self.apply_remote_unlink(op) {
+            Ok(()) => self.host.client.unlinked_code().into(),
+            Err(e) => e,
         }
     }
 
@@ -445,13 +749,44 @@ impl Core {
         server_url: Option<String>,
     ) -> Result<LinkStartDto, CoreError> {
         let server = vet_link_origin(server_url)?;
-        let client = self.api_client(http, false);
         let kind = self.host.client;
+
+        let (relink, user_id_known) = {
+            let state = self.lock_state()?;
+            let v = state.vault.as_ref().ok_or("locked")?;
+            (v.is_linked(), known_user_id(v.linked_user_id()).is_some())
+        };
+        if relink && !user_id_known {
+            if let Err(e) = self.authed_api(http, "GET", ME_ROUTE, None, |state, me| {
+                remember_me(state, me, false)
+            }) {
+                let dead_link = ["reauth_required", kind.unlinked_code()];
+                if !dead_link.contains(&e.code()) {
+                    return Err(e);
+                }
+            }
+        }
 
         let keys = crate::transport::generate_keypair();
 
         let install_id = self.install_state()?.install_id;
-        let device = json!({
+        let (op, expected_user_id) = {
+            let mut state = self.lock_state()?;
+            let v = state.vault.as_ref().ok_or("locked")?;
+            let expected_user_id = if relink || v.is_linked() {
+                Some(
+                    known_user_id(v.linked_user_id())
+                        .ok_or(LINK_ACCOUNT_UNKNOWN_ERR)?
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            state.bump_link_epoch();
+            (Operation::new(self, http, &state), expected_user_id)
+        };
+        let client = self.api_client(&op, false);
+        let mut init = json!({
             "device": {
                 "install_id": install_id.clone(),
                 "hostname": self.host.device.hostname,
@@ -461,14 +796,17 @@ impl Core {
                 "transport_public_key": keys.public_key.clone(),
             }
         });
+        if let Some(id) = &expected_user_id {
+            init["expected_user_id"] = json!(id);
+        }
 
         let mut req = client.request("POST", join(&server, kind.link_init_route()));
         req.headers
             .push(HttpHeader::new("Content-Type", "application/json"));
-        req.body = Some(serde_json::to_vec(&device).map_err(|_| "link_init_failed")?);
-        let resp = http.send(req).map_err(|e| match e {
-            HttpError::Cancelled => CANCELLED_ERR,
-            HttpError::Unreachable => "network_error",
+        req.body = Some(serde_json::to_vec(&init).map_err(|_| "link_init_failed")?);
+        let resp = op.send(req).map_err(|e| match e {
+            HttpError::Cancelled => op.cancelled(),
+            HttpError::Unreachable => NETWORK_ERR.into(),
         })?;
         if !(200..300).contains(&resp.status) {
             return Err("link_init_failed".into());
@@ -483,26 +821,134 @@ impl Core {
 
         let connect_url = kind.approval_url(&server, &token);
 
-        self.lock_state()?.pending_link = Some(PendingLink {
+        let mut state = op.current_state()?;
+        let mut next = state.vault.as_ref().ok_or("locked")?.clone();
+        next.set_pending_link(Some(PendingLink {
             server_url: server,
             token: token.clone(),
-            access_token: None,
-            email: None,
-            language: None,
+            started_at: now_unix() as i64,
             install_id,
             transport_private_key: keys.private_key,
             transport_public_key: keys.public_key,
+            access_token: None,
+            email: None,
+            language: None,
             transport_server_public_key: None,
-        });
+            expected_user_id,
+            user_id: None,
+        }));
+        commit_then(&mut state, next, State::bump_link_epoch)?;
 
         Ok(LinkStartDto { token, connect_url })
     }
 
+    pub fn pending_link(&self) -> Result<Option<PendingLinkDto>, CoreError> {
+        let state = self.lock_state()?;
+        let v = state.vault.as_ref().ok_or("locked")?;
+        Ok(live_pending_link(v).map(|p| PendingLinkDto {
+            server_url: p.server_url.clone(),
+            connect_url: self.host.client.approval_url(&p.server_url, &p.token),
+            started_at: p.started_at,
+        }))
+    }
+
+    pub fn link_cancel(&self) -> Result<(), CoreError> {
+        let mut state = self.lock_state()?;
+        let v = state.vault.as_ref().ok_or("locked")?;
+        if v.pending_link().is_none() {
+            state.bump_link_epoch();
+            return Ok(());
+        }
+        let mut next = v.clone();
+        next.set_pending_link(None);
+        commit_then(&mut state, next, State::bump_link_epoch)
+    }
+
+    fn settle_pending_link(
+        &self,
+        token: &str,
+        settle: impl FnOnce(PendingLink) -> Option<PendingLink>,
+    ) -> Result<(), CoreError> {
+        let mut state = self.lock_state()?;
+        let v = state.vault.as_ref().ok_or(SKIPPED_ERR)?;
+        let pending = v
+            .pending_link()
+            .filter(|p| p.token == token && awaits_answer(p))
+            .cloned()
+            .ok_or(SKIPPED_ERR)?;
+        let settled = settle(pending);
+        let ended = settled.is_none();
+        let mut next = v.clone();
+        next.set_pending_link(settled);
+        commit_then(&mut state, next, |state| {
+            if ended {
+                state.bump_link_epoch();
+            }
+        })
+    }
+
+    fn refuse_pending_link(
+        &self,
+        op: &Operation,
+        refusal: &str,
+    ) -> Result<LinkStatusDto, CoreError> {
+        let mut state = op.current_state()?;
+        let mut next = state.vault.as_ref().ok_or("locked")?.clone();
+        next.set_pending_link(None);
+        commit_then(&mut state, next, State::bump_link_epoch)?;
+        Err(refusal.into())
+    }
+
+    fn new_link_user_id(
+        &self,
+        op: &Operation,
+        pending: &PendingLink,
+    ) -> Result<Option<String>, CoreError> {
+        let (Some(token), Some(server_public_key)) = (
+            pending.access_token.as_deref(),
+            pending.transport_server_public_key.clone(),
+        ) else {
+            return Ok(None);
+        };
+        let tp = TransportCtx {
+            device_private_key: pending.transport_private_key.clone(),
+            server_public_key,
+            device_id: pending.install_id.clone(),
+        };
+        let client = self.api_client(op, false);
+        match send_api_once(
+            &client,
+            &pending.server_url,
+            "GET",
+            ME_ROUTE,
+            token,
+            None,
+            &tp,
+        ) {
+            Ok(me) => Ok(user_id_of(&me)),
+            Err(ApiErr::Detail(code)) => Err(code.into()),
+            Err(ApiErr::Network) => Err(NETWORK_ERR.into()),
+            Err(ApiErr::Cancelled) => Err(op.cancelled()),
+            Err(_) => Err("request_failed".into()),
+        }
+    }
+
     pub fn link_poll(&self, http: &dyn Http) -> Result<LinkPollDto, CoreError> {
-        let (server, token, install_id, private_key) = {
-            let state = self.lock_state()?;
-            let pl = state.pending_link.as_ref().ok_or("no_pending_link")?;
+        let (op, server, token, install_id, private_key) = {
+            let mut state = self.lock_state()?;
+            let v = state.vault.as_ref().ok_or("locked")?;
+            let pl = v.pending_link().ok_or("no_pending_link")?;
+            if !awaits_answer(pl) {
+                return Ok(link_poll_dto(pl));
+            }
+            if outlived_its_window(pl) {
+                let mut next = v.clone();
+                next.set_pending_link(None);
+                commit(&mut state, next)?;
+                return Err(LINK_EXPIRED_ERR.into());
+            }
             (
+                Operation::new(self, http, &state),
                 pl.server_url.clone(),
                 pl.token.clone(),
                 pl.install_id.clone(),
@@ -512,7 +958,7 @@ impl Core {
 
         let kind = self.host.client;
         let nonce = crate::transport::new_request_nonce();
-        let client = self.api_client(http, false);
+        let client = self.api_client(&op, false);
         let mut req = client.request("POST", join(&server, kind.link_check_route()));
         req.headers.push(HttpHeader::new(
             crate::transport::TRANSPORT_HEADER,
@@ -524,11 +970,15 @@ impl Core {
             .push(HttpHeader::new("Content-Type", "application/json"));
         req.body =
             Some(serde_json::to_vec(&json!({ "token": token })).map_err(|_| "network_error")?);
-        let resp = http.send(req).map_err(|e| match e {
-            HttpError::Cancelled => CANCELLED_ERR,
-            HttpError::Unreachable => "network_error",
+        let resp = op.send(req).map_err(|e| match e {
+            HttpError::Cancelled => op.cancelled(),
+            HttpError::Unreachable => NETWORK_ERR.into(),
         })?;
         if !(200..300).contains(&resp.status) {
+            if says_account_mismatch(&resp.body) {
+                self.settle_pending_link(&token, |_| None)?;
+                return Err(LINK_ACCOUNT_MISMATCH_ERR.into());
+            }
             return Ok(LinkPollDto {
                 connected: false,
                 email: None,
@@ -550,40 +1000,34 @@ impl Core {
                 .map_err(|_| "link_transport_failed")?;
             body = serde_json::from_slice(&plain).map_err(|_| "link_transport_failed")?;
         }
-        let connected = body
-            .get("connected")
-            .and_then(|c| c.as_bool())
-            .unwrap_or(false);
+        let flag = |name: &str| body.get(name).and_then(|c| c.as_bool()).unwrap_or(false);
+        let text = |name: &str| body.get(name).and_then(|t| t.as_str()).map(String::from);
 
-        if connected {
-            let access_token = body
-                .get("access_token")
-                .and_then(|t| t.as_str())
-                .map(String::from);
-            let email = body.get("email").and_then(|t| t.as_str()).map(String::from);
-            let language = body
-                .get("language")
-                .and_then(|t| t.as_str())
-                .map(String::from);
-            let server_public_key = body
-                .get("transport_server_public_key")
-                .and_then(|t| t.as_str())
-                .map(String::from);
-
-            {
-                let mut state = self.lock_state()?;
-                if let Some(pl) = state.pending_link.as_mut() {
-                    pl.access_token = access_token;
-                    pl.email = email.clone();
-                    pl.language = language.clone();
-                    pl.transport_server_public_key = server_public_key;
-                }
-            }
+        if let (true, Some(access_token)) = (flag("connected"), text("access_token")) {
+            let (email, language) = (text("email"), text("language"));
+            let server_public_key = text("transport_server_public_key");
+            let user_id = text("user_id");
+            let (answered_email, answered_language) = (email.clone(), language.clone());
+            self.settle_pending_link(&token, |pending| {
+                Some(PendingLink {
+                    access_token: Some(access_token),
+                    email: answered_email,
+                    language: answered_language,
+                    transport_server_public_key: server_public_key,
+                    user_id,
+                    ..pending
+                })
+            })?;
             return Ok(LinkPollDto {
                 connected: true,
                 email,
                 language,
             });
+        }
+
+        if flag("expired") {
+            self.settle_pending_link(&token, |_| None)?;
+            return Err(LINK_EXPIRED_ERR.into());
         }
 
         Ok(LinkPollDto {
@@ -629,36 +1073,76 @@ impl Core {
         }
     }
 
-    pub fn link_finalize(&self) -> Result<LinkStatusDto, CoreError> {
-        {
-            let mut state = self.lock_state()?;
-            let pl = state.pending_link.as_ref().ok_or("no_pending_link")?;
-            let at = pl.access_token.clone().ok_or("no_pending_link")?;
-            let (server, email, language, private_key, public_key, server_public_key) = (
-                pl.server_url.clone(),
-                pl.email.clone(),
-                pl.language.clone(),
-                pl.transport_private_key.clone(),
-                pl.transport_public_key.clone(),
-                pl.transport_server_public_key.clone(),
-            );
+    pub fn link_finalize(&self, http: &dyn Http) -> Result<LinkStatusDto, CoreError> {
+        let (op, pending, access_token, relink) = {
+            let state = self.lock_state()?;
+            let v = state.vault.as_ref().ok_or("locked")?;
+            let pending = v.pending_link().cloned().ok_or("no_pending_link")?;
+            let access_token = pending.access_token.clone().ok_or("no_pending_link")?;
+            let relink = v.is_linked() || pending.expected_user_id.is_some();
+            (
+                Operation::new(self, http, &state),
+                pending,
+                access_token,
+                relink,
+            )
+        };
 
+        let found = match known_user_id(pending.user_id.as_deref()) {
+            Some(id) => Some(id.to_string()),
+            None => match self.new_link_user_id(&op, &pending) {
+                Ok(found) => found,
+                Err(e) if e.code() == LINK_ACCOUNT_MISMATCH_ERR => {
+                    return self.refuse_pending_link(&op, LINK_ACCOUNT_MISMATCH_ERR);
+                }
+                Err(e) if relink || [CANCELLED_ERR, SKIPPED_ERR].contains(&e.code()) => {
+                    return Err(e);
+                }
+                Err(_) => None,
+            },
+        };
+        if relink {
+            match (
+                known_user_id(pending.expected_user_id.as_deref()),
+                found.as_deref(),
+            ) {
+                (Some(expected), Some(found)) if expected == found => {}
+                (Some(_), Some(_)) => {
+                    return self.refuse_pending_link(&op, LINK_ACCOUNT_MISMATCH_ERR);
+                }
+                _ => return self.refuse_pending_link(&op, LINK_ACCOUNT_UNKNOWN_ERR),
+            }
+        }
+
+        {
+            let mut state = op.current_state()?;
             let mut next = state.vault.as_ref().ok_or("locked")?.clone();
-            next.set_link(server, at, email, language);
-            next.set_transport_device_keys(private_key, public_key);
-            if let Some(server_key) = server_public_key {
+            next.set_link(
+                pending.server_url,
+                access_token,
+                pending.email,
+                pending.language,
+            );
+            next.set_transport_device_keys(
+                pending.transport_private_key,
+                pending.transport_public_key,
+            );
+            if let Some(server_key) = pending.transport_server_public_key {
                 next.set_transport_server_public_key(server_key);
             }
+            next.set_linked_user_id(found);
+            next.set_pending_link(None);
+            sync::forget_unsettled_deletions(next.data_mut());
             commit_then(&mut state, next, |state| {
-                state.pending_link = None;
                 state.needs_reauth = false;
+                state.bump_link_epoch();
             })?;
         }
         self.link_status()
     }
 
     pub fn link_disconnect(&self, http: &dyn Http) -> Result<LinkDisconnectedDto, CoreError> {
-        let (server, token, tp) = {
+        let (op, server, token, tp) = {
             let mut state = self.lock_state()?;
             let v = state.vault.as_ref().ok_or("locked")?;
             if crate::policy::requires_account_link(v.client_policy()) {
@@ -666,13 +1150,15 @@ impl Core {
             }
             let server = v.server_url().map(String::from);
             let token = v.access_token().map(String::from);
-            (server, token, self.transport_snapshot(&mut state))
+            let tp = self.transport_snapshot(&mut state);
+            state.bump_link_epoch();
+            (Operation::new(self, http, &state), server, token, tp)
         };
 
         let server_unreachable = match (server, token, tp) {
             (Some(server), Some(token), Some(tp)) => {
-                match revoke_this_device(&self.api_client(http, false), &server, &token, &tp) {
-                    DeviceRevoke::Cancelled => return Err(CANCELLED_ERR.into()),
+                match revoke_this_device(&self.api_client(&op, false), &server, &token, &tp) {
+                    DeviceRevoke::Cancelled => return Err(op.cancelled()),
                     revoked => revoked == DeviceRevoke::ServerUnreachable,
                 }
             }
@@ -681,13 +1167,12 @@ impl Core {
         };
 
         {
-            let mut state = self.lock_state()?;
+            let mut state = op.current_state()?;
             let mut next = state.vault.as_ref().ok_or("locked")?.clone();
-            sync::wipe_account_data(next.data_mut(), now_unix() as i64);
-            commit_then(&mut state, next, |state| {
-                state.update_base = None;
-                state.needs_reauth = false;
-            })?;
+            Restriction::Unlinked.apply(&mut next, now_unix() as i64);
+            state.update_base = None;
+            state.needs_reauth = false;
+            commit_restricted(&mut state, Restriction::Unlinked, next)?;
         }
         Ok(LinkDisconnectedDto { server_unreachable })
     }
@@ -698,48 +1183,53 @@ impl Core {
         }
         let out = self.sync_now_inner(http);
         let reachable = match &out {
-            Err(e) if e.code() == CANCELLED_ERR => None,
+            Err(e) if [CANCELLED_ERR, SKIPPED_ERR, LINK_IN_PROGRESS_ERR].contains(&e.code()) => {
+                None
+            }
             Ok(r) => Some(!r.offline),
             Err(_) => Some(true),
         };
         self.net_finish(NetDuty::Sync, reachable);
-        out
+        match out {
+            Err(e) if e.code() == SKIPPED_ERR => Ok(SyncReport::skipped()),
+            out => out,
+        }
     }
 
     fn sync_now_inner(&self, http: &dyn Http) -> Result<SyncReport, CoreError> {
-        let (link, server, mut token, last_sync_at, wants_id_map) = {
-            let state = self.lock_state()?;
-            let v = state.vault.as_ref().ok_or("locked")?;
-            let link = sync::link_identity(v.data()).ok_or("not_linked")?;
-            (
-                link,
-                v.server_url().unwrap_or(DEFAULT_SERVER_URL).to_string(),
-                v.access_token().unwrap_or_default().to_string(),
-                v.last_sync_at().unwrap_or(0),
-                crate::legacy_ids::holds_integer_ids(v.data()),
-            )
-        };
-
-        let client = self.api_client(http, wants_id_map);
-        let sync_route = self.host.client.sync_route();
         let mut report = SyncReport::default();
-
-        let tp = {
+        let (op, server, mut token, last_sync_at, wants_id_map, tp) = {
             let mut state = self.lock_state()?;
+            let (server, token) = link_snapshot(&state)?;
+            let v = state.vault.as_ref().ok_or("locked")?;
+            let last_sync_at = v.last_sync_at().unwrap_or(0);
+            let wants_id_map = crate::legacy_ids::holds_integer_ids(v.data());
             mark_server_contact(&mut state);
-            match self.sealed_transport(&mut state) {
+            let tp = match self.sealed_transport(&mut state) {
                 Ok(tp) => tp,
                 Err(code) => {
                     report.errors.push(code);
                     return Ok(report);
                 }
-            }
+            };
+            (
+                Operation::new(self, http, &state),
+                server,
+                token,
+                last_sync_at,
+                wants_id_map,
+                tp,
+            )
         };
+
+        let client = self.api_client(&op, wants_id_map);
+        let sync_route = self.host.client.sync_route();
+        let stopped = |report: SyncReport| op.ensure_current().map(|()| report);
 
         let pull: SyncPullResponse = match api_get_json(&client, &server, sync_route, &token, &tp) {
             Ok(v) => v,
             Err(HttpErr::Unlinked) => {
-                return self.sync_unlinked(&link);
+                return self.sync_unlinked(&op);
             }
             Err(HttpErr::Unauthorized) => match refresh_token(&client, &server, &token, &tp) {
                 RefreshOutcome::Token {
@@ -747,110 +1237,159 @@ impl Core {
                     server_public_key,
                 } => {
                     token = new_tok.clone();
-                    self.persist_refresh(&link, new_tok, server_public_key);
-                    self.with_state(|s| s.needs_reauth = false);
+                    self.persist_refresh(&op, new_tok, server_public_key)?;
                     match api_get_json(&client, &server, sync_route, &token, &tp) {
                         Ok(v) => v,
                         Err(HttpErr::Unlinked) => {
-                            return self.sync_unlinked(&link);
+                            return self.sync_unlinked(&op);
                         }
                         Err(HttpErr::UpdateRequired) => {
-                            self.with_state(|s| s.server_update_required = true);
+                            op.current_state()?.server_update_required = true;
                             report.errors.push(UPDATE_REQUIRED_ERR.to_string());
                             return Ok(report);
                         }
                         Err(HttpErr::AccountDenied) => {
-                            self.apply_account_denied();
+                            self.apply_account_denied(&op)?;
                             report.errors.push(ACCOUNT_DENIED_ERR.to_string());
                             return Ok(report);
                         }
                         Err(HttpErr::TransportDowngraded) => {
                             report.errors.push(TRANSPORT_ERR.to_string());
-                            return Ok(report);
+                            return stopped(report);
                         }
                         Err(HttpErr::TransportKeyRequired) => {
-                            let mut state = self.lock_state()?;
-                            report.errors.push(require_relink(&mut state));
+                            report
+                                .errors
+                                .push(require_relink(&mut *op.current_state()?));
                             return Ok(report);
                         }
-                        Err(HttpErr::Cancelled) => return Err(CANCELLED_ERR.into()),
+                        Err(HttpErr::Cancelled) => return Err(op.cancelled()),
                         Err(_) => {
                             report.errors.push("sync_pull_failed".to_string());
-                            return Ok(report);
+                            return stopped(report);
                         }
                     }
                 }
                 RefreshOutcome::Unlinked => {
-                    return self.sync_unlinked(&link);
+                    return self.sync_unlinked(&op);
                 }
                 RefreshOutcome::Refused => {
-                    self.with_state(|s| s.needs_reauth = true);
+                    op.current_state()?.needs_reauth = true;
                     report.errors.push("reauth_required".to_string());
                     return Ok(report);
                 }
                 RefreshOutcome::Unreachable => {
                     report.errors.push("sync_pull_failed".to_string());
                     report.offline = true;
-                    return Ok(report);
+                    return stopped(report);
                 }
                 RefreshOutcome::Downgraded => {
                     report.errors.push(TRANSPORT_ERR.to_string());
-                    return Ok(report);
+                    return stopped(report);
                 }
-                RefreshOutcome::Cancelled => return Err(CANCELLED_ERR.into()),
+                RefreshOutcome::Cancelled => return Err(op.cancelled()),
             },
             Err(HttpErr::Transport) => {
                 report.errors.push("sync_pull_failed".to_string());
                 report.offline = true;
-                return Ok(report);
+                return stopped(report);
             }
             Err(HttpErr::UpdateRequired) => {
-                self.with_state(|s| s.server_update_required = true);
+                op.current_state()?.server_update_required = true;
                 report.errors.push(UPDATE_REQUIRED_ERR.to_string());
                 return Ok(report);
             }
             Err(HttpErr::AccountDenied) => {
-                self.apply_account_denied();
+                self.apply_account_denied(&op)?;
                 report.errors.push(ACCOUNT_DENIED_ERR.to_string());
                 return Ok(report);
             }
             Err(HttpErr::TransportKeyRequired) => {
-                let mut state = self.lock_state()?;
-                report.errors.push(require_relink(&mut state));
+                report
+                    .errors
+                    .push(require_relink(&mut *op.current_state()?));
                 return Ok(report);
             }
             Err(HttpErr::TransportDowngraded) => {
                 report.errors.push(TRANSPORT_ERR.to_string());
-                return Ok(report);
+                return stopped(report);
             }
-            Err(HttpErr::Cancelled) => return Err(CANCELLED_ERR.into()),
+            Err(HttpErr::Cancelled) => return Err(op.cancelled()),
             Err(_) => {
                 report.errors.push("sync_pull_failed".to_string());
-                return Ok(report);
+                return stopped(report);
             }
         };
 
-        self.with_state(|s| s.server_update_required = false);
-
         let now = now_unix() as i64;
+        let policy_blob = pull
+            .policy
+            .as_ref()
+            .filter(|value| !value.is_null())
+            .and_then(|value| serde_json::to_string(value).ok());
+        let answered_policy = |stored: Option<StoredClientPolicy>, user_id: Option<&str>| {
+            let (policy, outcome) = crate::policy::apply_response(
+                self.host.client,
+                stored,
+                policy_blob.as_deref(),
+                pull.org_access.as_deref(),
+                user_id,
+                now,
+            );
+            (policy, outcome == crate::policy::ApplyOutcome::Accepted)
+        };
 
         let folder_jobs: Vec<FolderJob> = {
-            let mut state = self.lock_state()?;
+            let mut state = op.current_state()?;
+            state.server_update_required = false;
             let mut v = state.vault.as_ref().ok_or("locked")?.clone();
-            if !sync::same_link(&link, v.data()) {
-                return Ok(SyncReport::skipped());
-            }
 
             if !crate::legacy_ids::convert(v.data_mut(), pull.legacy_id_map.as_ref()) {
                 report.errors.push("sync_pull_failed".to_string());
                 return Ok(report);
             }
 
-            let revoked_removed = sync::wipe_revoked_org_material(v.data_mut(), &pull, now);
+            let (next_policy, policy_in_answer) = answered_policy(
+                v.client_policy().cloned(),
+                known_user_id(v.linked_user_id()),
+            );
+            let turned_off = v.org_access_granted()
+                && !crate::vault::grants_org_access(
+                    next_policy.as_ref(),
+                    pull.org_access.as_deref(),
+                    pull.organization_id.as_deref(),
+                    policy_in_answer,
+                );
+            let restriction = match sync::revoked_org_grant(&pull) {
+                Some(kept) => Some(Restriction::OrgRevoked(kept)),
+                None => turned_off.then_some(Restriction::OrgUnverified),
+            };
+            if let Some(restriction) = restriction {
+                let removed = restriction.apply(&mut v, now);
+                report.deleted = removed.credentials_removed as u32;
+                if turned_off || removed.credentials_removed + removed.collections_removed > 0 {
+                    commit_restricted(&mut state, restriction, v.clone())?;
+                    op.rebase(&state);
+                }
+            }
 
+            let before_merge = v.clone();
             let pull_stats = sync::merge_pull(v.data_mut(), &pull, now, last_sync_at);
             report.pulled = pull_stats.pulled as u32;
-            report.deleted = (pull_stats.deleted + revoked_removed) as u32;
+            report.deleted += pull_stats.deleted as u32;
+            if let Some(withdrawal) = sync::OrgWithdrawal::between(before_merge.data(), v.data()) {
+                let restriction = Restriction::OrgWithdrawn(withdrawal);
+                let mut trimmed = before_merge;
+                restriction.apply(&mut trimmed, now);
+                commit_restricted(&mut state, restriction, trimmed)?;
+                op.rebase(&state);
+            }
+            v.set_client_policy(next_policy);
+            v.set_org_access(
+                pull.org_access.clone(),
+                pull.organization_id.clone(),
+                policy_in_answer,
+            );
 
             let mut jobs = Vec::new();
             let folder_plan = sync::plan_folder_push(v.data());
@@ -913,12 +1452,12 @@ impl Core {
             jobs
         };
 
-        let mut cancelled = false;
+        let mut stop: Option<RunStop> = None;
         let mut folder_ids_resolved: Vec<(uuid::Uuid, String)> = Vec::new();
         let mut folder_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut folder_names_sent: Vec<(uuid::Uuid, String)> = Vec::new();
         for job in folder_jobs {
-            if cancelled {
+            if stop.is_some() {
                 break;
             }
             match job {
@@ -940,13 +1479,10 @@ impl Core {
                                 report.pushed += 1;
                             }
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&link),
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("folder_push_failed".to_string());
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("folder_push_failed"))?
                         }
-                        Err(_) => report.errors.push("folder_push_failed".to_string()),
                     }
                 }
                 FolderJob::Update {
@@ -968,13 +1504,10 @@ impl Core {
                             folder_names_sent.push((local_id, name));
                             report.pushed += 1;
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&link),
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("folder_push_failed".to_string());
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("folder_push_failed"))?
                         }
-                        Err(_) => report.errors.push("folder_push_failed".to_string()),
                     }
                 }
                 FolderJob::Delete {
@@ -994,24 +1527,18 @@ impl Core {
                             folder_tombstones_done.push(local_id);
                             report.pushed += 1;
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&link),
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("folder_delete_failed".to_string());
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("folder_delete_failed"))?
                         }
-                        Err(_) => report.errors.push("folder_delete_failed".to_string()),
                     }
                 }
             }
         }
 
         let cred_jobs: Vec<CredentialJob> = {
-            let mut state = self.lock_state()?;
+            let mut state = op.current_state()?;
             let mut v = state.vault.as_ref().ok_or("locked")?.clone();
-            if !sync::same_link(&link, v.data()) {
-                return Ok(SyncReport::skipped());
-            }
             for (local_id, sid) in folder_ids_resolved {
                 if let Some(f) = v.data_mut().folders.iter_mut().find(|f| f.id == local_id) {
                     f.server_id = Some(sid);
@@ -1035,12 +1562,15 @@ impl Core {
                 .collect();
 
             let mut jobs = Vec::new();
-            let withheld: HashSet<String> = pull.withheld_ids.iter().cloned().collect();
-            for action in sync::plan_credential_push(v.data(), &withheld) {
-                match action {
-                    CredentialPush::Create(uuid) => {
-                        if let Some((payload, sent, folders_sent)) =
-                            v.data().credentials.iter().find(|c| c.id == uuid).map(|c| {
+            if stop.is_none() {
+                let withheld: HashSet<String> = pull.withheld_ids.iter().cloned().collect();
+                for action in sync::plan_credential_push(v.data(), &withheld) {
+                    match action {
+                        CredentialPush::Create(uuid) => {
+                            if let Some(c) =
+                                v.data_mut().credentials.iter_mut().find(|c| c.id == uuid)
+                            {
+                                let client_reference = c.mark_create_sent().to_string();
                                 let folder_ids: Vec<&str> = c
                                     .folder_ids
                                     .iter()
@@ -1054,43 +1584,42 @@ impl Core {
                                     "algorithm": c.algorithm,
                                     "digits": c.digits,
                                     "period": c.period,
+                                    "client_reference": client_reference,
                                 });
-                                let folders_sent = folder_ids.len() == c.folder_ids.len();
-                                (payload, Box::new(c.clone()), folders_sent)
-                            })
-                        {
-                            jobs.push(CredentialJob::Create {
-                                local_id: uuid,
-                                payload,
-                                sent,
-                                folders_sent,
-                            });
-                        }
-                    }
-                    CredentialPush::Update {
-                        local_id,
-                        server_id,
-                    } => {
-                        if let Some(c) = v.data().credentials.iter().find(|c| c.id == local_id) {
-                            let plan = sync::plan_credential_update(c, &folder_id_map);
-                            if plan.put.is_some() || plan.rotate.is_some() {
-                                jobs.push(CredentialJob::Update {
-                                    server_id,
-                                    plan,
+                                jobs.push(CredentialJob::Create {
+                                    folders_sent: folder_ids.len() == c.folder_ids.len(),
+                                    client_reference,
+                                    payload,
                                     sent: Box::new(c.clone()),
                                 });
                             }
                         }
-                    }
-                    CredentialPush::Delete {
-                        local_id,
-                        server_id,
-                    } => jobs.push(CredentialJob::Delete {
-                        local_id,
-                        server_id,
-                    }),
-                    CredentialPush::PurgeTombstone(local_id) => {
-                        v.data_mut().credentials.retain(|c| c.id != local_id)
+                        CredentialPush::Update {
+                            local_id,
+                            server_id,
+                        } => {
+                            if let Some(c) = v.data().credentials.iter().find(|c| c.id == local_id)
+                            {
+                                let plan = sync::plan_credential_update(c, &folder_id_map);
+                                if plan.put.is_some() || plan.rotate.is_some() {
+                                    jobs.push(CredentialJob::Update {
+                                        server_id,
+                                        plan,
+                                        sent: Box::new(c.clone()),
+                                    });
+                                }
+                            }
+                        }
+                        CredentialPush::Delete {
+                            local_id,
+                            server_id,
+                        } => jobs.push(CredentialJob::Delete {
+                            local_id,
+                            server_id,
+                        }),
+                        CredentialPush::PurgeTombstone(local_id) => {
+                            v.data_mut().credentials.retain(|c| c.id != local_id)
+                        }
                     }
                 }
             }
@@ -1098,21 +1627,21 @@ impl Core {
             jobs
         };
 
-        let mut cred_ids_resolved: Vec<(uuid::Uuid, String, bool)> = Vec::new();
+        let mut creates_answered: Vec<CreateAnswer> = Vec::new();
         let mut cred_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut cred_groups_sent: Vec<(Credential, PendingEdits)> = Vec::new();
         for job in cred_jobs {
-            if cancelled {
+            if stop.is_some() {
                 break;
             }
             match job {
                 CredentialJob::Create {
-                    local_id,
+                    client_reference,
                     payload,
                     sent,
                     folders_sent,
                 } => {
-                    match api_send_json(
+                    match api_send_json_status(
                         &client,
                         &server,
                         "POST",
@@ -1121,32 +1650,41 @@ impl Core {
                         Some(&payload),
                         &tp,
                     ) {
-                        Ok(resp) => {
-                            if let Some(sid) = resp.get("id").and_then(|x| x.as_str()) {
-                                cred_ids_resolved.push((local_id, sid.to_string(), folders_sent));
-                                cred_groups_sent.push((
-                                    *sent,
-                                    PendingEdits {
-                                        identity: true,
-                                        folders: folders_sent,
-                                        totp: true,
+                        Ok((status, resp)) => {
+                            if let Some(sid) = resp
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .filter(|sid| !sid.is_empty())
+                            {
+                                creates_answered.push(CreateAnswer {
+                                    client_reference,
+                                    outcome: CreateOutcome::Created {
+                                        server_id: sid.to_string(),
+                                        replayed: status != 201,
+                                        sent,
+                                        folders_sent,
                                     },
-                                ));
+                                });
                                 report.pushed += 1;
                             }
                         }
+                        Err(HttpErr::InTrash) => creates_answered.push(CreateAnswer {
+                            client_reference,
+                            outcome: CreateOutcome::InTrash,
+                        }),
                         Err(HttpErr::LimitReached) => {
+                            creates_answered.push(CreateAnswer {
+                                client_reference,
+                                outcome: CreateOutcome::LimitReached,
+                            });
                             if !report.errors.iter().any(|e| e == LIMIT_ERR) {
                                 report.errors.push(LIMIT_ERR.to_string());
                             }
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&link),
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("cred_push_failed".to_string());
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("cred_push_failed"))?
                         }
-                        Err(_) => report.errors.push("cred_push_failed".to_string()),
                     }
                 }
                 CredentialJob::Update {
@@ -1168,7 +1706,7 @@ impl Core {
                         ),
                     ];
                     for (method, path, body) in calls {
-                        if cancelled {
+                        if stop.is_some() {
                             break;
                         }
                         let Some(body) = body else { continue };
@@ -1190,13 +1728,10 @@ impl Core {
                                 }
                                 report.pushed += 1;
                             }
-                            Err(HttpErr::Unlinked) => return self.sync_unlinked(&link),
-                            Err(HttpErr::Cancelled) => cancelled = true,
-                            Err(HttpErr::Transport) => {
-                                report.offline = true;
-                                report.errors.push("cred_push_failed".to_string());
+                            Err(e) => {
+                                stop =
+                                    self.run_failure(&op, &mut report, e, Some("cred_push_failed"))?
                             }
-                            Err(_) => report.errors.push("cred_push_failed".to_string()),
                         }
                     }
                     if groups.any() {
@@ -1220,49 +1755,32 @@ impl Core {
                             cred_tombstones_done.push(local_id);
                             report.pushed += 1;
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&link),
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("cred_delete_failed".to_string());
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("cred_delete_failed"))?
                         }
-                        Err(_) => report.errors.push("cred_delete_failed".to_string()),
                     }
                 }
             }
         }
 
-        let me = if cancelled {
+        let me = if stop.is_some() {
             None
         } else {
             match api_get_json::<serde_json::Value>(&client, &server, ME_ROUTE, &token, &tp) {
                 Ok(me) => Some(me),
-                Err(HttpErr::Unlinked) => return self.sync_unlinked(&link),
-                Err(HttpErr::Cancelled) => {
-                    cancelled = true;
+                Err(e) => {
+                    stop = self.run_failure(&op, &mut report, e, None)?;
                     None
                 }
-                Err(_) => None,
             }
         };
 
         {
-            let mut state = self.lock_state()?;
+            let mut state = op.current_state()?;
             let mut v = state.vault.as_ref().ok_or("locked")?.clone();
-            if !sync::same_link(&link, v.data()) {
-                return Ok(SyncReport::skipped());
-            }
-            for (local_id, sid, folders_sent) in cred_ids_resolved {
-                if let Some(c) = v
-                    .data_mut()
-                    .credentials
-                    .iter_mut()
-                    .find(|c| c.id == local_id)
-                {
-                    c.server_id = Some(sid);
-                    c.server_revision = Some(0);
-                    c.pending.folders |= !folders_sent;
-                }
+            for answer in creates_answered {
+                answer.settle(v.data_mut());
             }
             for local_id in cred_tombstones_done {
                 v.data_mut().credentials.retain(|c| c.id != local_id);
@@ -1286,107 +1804,114 @@ impl Core {
                 if let Some(field) = me.get("plan_max_credentials") {
                     v.set_plan_max_credentials(field.as_i64());
                 }
-                if let Some(id) = me.get("id").and_then(|x| x.as_str()) {
-                    v.set_linked_user_id(Some(id.to_string()));
+                let id_was_known = known_user_id(v.linked_user_id()).is_some();
+                remember_user_id(&mut v, &me);
+                let learned_id = known_user_id(v.linked_user_id()).map(String::from);
+                if let (false, Some(user_id)) = (id_was_known, learned_id) {
+                    let (checked, policy_in_answer) =
+                        answered_policy(v.client_policy().cloned(), Some(&user_id));
+                    v.set_client_policy(checked);
+                    v.set_org_access(
+                        pull.org_access.clone(),
+                        pull.organization_id.clone(),
+                        policy_in_answer,
+                    );
                 }
             }
-
-            let blob = pull.policy.as_ref().and_then(|value| {
-                if value.is_null() {
-                    None
-                } else {
-                    serde_json::to_string(value).ok()
-                }
-            });
-            let (next_policy, _outcome) = crate::policy::apply_response(
-                self.host.client,
-                v.client_policy().cloned(),
-                blob.as_deref(),
-                pull.org_access.as_deref(),
-                v.linked_user_id(),
-                now,
-            );
-            v.set_client_policy(next_policy);
 
             v.set_last_sync_at(now);
             v.set_last_server_check(now);
             v.set_server_denied(false);
             commit(&mut state, v)?;
+            if stop.is_none() && report.errors.is_empty() {
+                state.needs_reauth = false;
+            }
         }
 
-        if cancelled {
+        if stop == Some(RunStop::Cancelled) {
             return Err(CANCELLED_ERR.into());
-        }
-        if report.errors.is_empty() {
-            self.with_state(|s| s.needs_reauth = false);
         }
         Ok(report)
     }
 
     fn authed_api(
         &self,
-        client: &ApiClient<'_>,
+        http: &dyn Http,
         method: &str,
         path: &str,
         body: Option<&serde_json::Value>,
+        answered: impl FnOnce(&mut State, &serde_json::Value),
     ) -> Result<serde_json::Value, CoreError> {
-        let (server, token, link, tp) = {
+        let (op, server, token, tp) = {
             let mut state = self.lock_state()?;
-            let (server, token, link) = link_snapshot(&state)?;
+            let (server, token) = link_snapshot(&state)?;
             let tp = self.sealed_transport(&mut state)?;
             mark_server_contact(&mut state);
-            (server, token, link, tp)
+            (Operation::new(self, http, &state), server, token, tp)
         };
-        match send_api_once(client, &server, method, path, &token, body, &tp) {
+        let client = self.api_client(&op, false);
+        match send_api_once(&client, &server, method, path, &token, body, &tp) {
             Ok(v) => {
-                self.with_state(|s| net_observe(s, true));
+                let mut state = op.current_state()?;
+                net_observe(&mut state, true);
+                answered(&mut state, &v);
                 Ok(v)
             }
             Err(ApiErr::Detail(code)) => {
-                self.with_state(|s| net_observe(s, true));
+                net_observe(&mut *op.current_state()?, true);
                 Err(code.into())
             }
             Err(ApiErr::Network) => {
-                self.with_state(|s| net_observe(s, false));
+                net_observe(&mut *op.current_state()?, false);
                 Err("network_error".into())
             }
             Err(ApiErr::RelinkRequired) => {
-                let mut state = self.lock_state()?;
+                let mut state = op.current_state()?;
                 net_observe(&mut state, true);
                 Err(require_relink(&mut state).into())
             }
-            Err(ApiErr::Unlinked) => Err(self.unlinked_code(&link).into()),
-            Err(ApiErr::Cancelled) => Err(CANCELLED_ERR.into()),
-            Err(ApiErr::Unauthorized) => match refresh_token(client, &server, &token, &tp) {
+            Err(ApiErr::Unlinked) => Err(self.unlinked_code(&op)),
+            Err(ApiErr::Cancelled) => Err(op.cancelled()),
+            Err(ApiErr::Unauthorized) => match refresh_token(&client, &server, &token, &tp) {
                 RefreshOutcome::Token {
                     token: new_token,
                     server_public_key,
                 } => {
-                    self.persist_refresh(&link, new_token.clone(), server_public_key);
-                    self.with_state(|s| s.needs_reauth = false);
-                    match send_api_once(client, &server, method, path, &new_token, body, &tp) {
-                        Ok(v) => Ok(v),
-                        Err(ApiErr::Detail(code)) => Err(code.into()),
-                        Err(ApiErr::Unlinked) => Err(self.unlinked_code(&link).into()),
-                        Err(ApiErr::RelinkRequired) => {
-                            let mut state = self.lock_state()?;
-                            Err(require_relink(&mut state).into())
+                    self.persist_refresh(&op, new_token.clone(), server_public_key)?;
+                    match send_api_once(&client, &server, method, path, &new_token, body, &tp) {
+                        Ok(v) => {
+                            answered(&mut *op.current_state()?, &v);
+                            Ok(v)
                         }
-                        Err(ApiErr::Cancelled) => Err(CANCELLED_ERR.into()),
-                        _ => Err("request_failed".into()),
+                        Err(ApiErr::Detail(code)) => {
+                            op.ensure_current()?;
+                            Err(code.into())
+                        }
+                        Err(ApiErr::Unlinked) => Err(self.unlinked_code(&op)),
+                        Err(ApiErr::RelinkRequired) => {
+                            Err(require_relink(&mut *op.current_state()?).into())
+                        }
+                        Err(ApiErr::Cancelled) => Err(op.cancelled()),
+                        _ => {
+                            op.ensure_current()?;
+                            Err("request_failed".into())
+                        }
                     }
                 }
-                RefreshOutcome::Unlinked => Err(self.unlinked_code(&link).into()),
+                RefreshOutcome::Unlinked => Err(self.unlinked_code(&op)),
                 RefreshOutcome::Refused => {
-                    self.with_state(|s| s.needs_reauth = true);
+                    op.current_state()?.needs_reauth = true;
                     Err("reauth_required".into())
                 }
                 RefreshOutcome::Unreachable => {
-                    self.with_state(|s| net_observe(s, false));
+                    net_observe(&mut *op.current_state()?, false);
                     Err("network_error".into())
                 }
-                RefreshOutcome::Downgraded => Err(TRANSPORT_ERR.into()),
-                RefreshOutcome::Cancelled => Err(CANCELLED_ERR.into()),
+                RefreshOutcome::Downgraded => {
+                    op.ensure_current()?;
+                    Err(TRANSPORT_ERR.into())
+                }
+                RefreshOutcome::Cancelled => Err(op.cancelled()),
             },
         }
     }
@@ -1394,7 +1919,10 @@ impl Core {
     pub fn heartbeat_tick(&self, http: &dyn Http) -> bool {
         let due = match self.state.lock() {
             Ok(state) => {
-                state.vault.as_ref().is_some_and(|v| v.is_linked())
+                state
+                    .vault
+                    .as_ref()
+                    .is_some_and(|v| v.is_linked() && live_pending_link(v).is_none())
                     && now_unix().saturating_sub(state.last_server_contact)
                         >= HEARTBEAT_MIN_GAP_SECONDS
             }
@@ -1407,9 +1935,13 @@ impl Core {
         if !self.net_begin(NetDuty::Heartbeat, false) {
             return false;
         }
-        let res = self.authed_api(&self.api_client(http, false), "GET", ME_ROUTE, None);
+        let res = self.authed_api(http, "GET", ME_ROUTE, None, |state, me| {
+            remember_me(state, me, false)
+        });
         let reachable = match &res {
-            Err(e) if e.code() == CANCELLED_ERR => None,
+            Err(e) if [CANCELLED_ERR, SKIPPED_ERR, LINK_IN_PROGRESS_ERR].contains(&e.code()) => {
+                None
+            }
             Err(e) => Some(e.code() != "network_error"),
             Ok(_) => Some(true),
         };
@@ -1418,21 +1950,14 @@ impl Core {
     }
 
     pub fn phones_list(&self, http: &dyn Http) -> Result<String, CoreError> {
-        self.authed_api(&self.api_client(http, false), "GET", PHONES_ROUTE, None)
+        self.authed_api(http, "GET", PHONES_ROUTE, None, |_, _| {})
             .map(|v| v.to_string())
     }
 
     pub fn account_info(&self, http: &dyn Http) -> Result<String, CoreError> {
-        let me = self.authed_api(&self.api_client(http, false), "GET", ME_ROUTE, None)?;
-        if let Some(field) = me.get("plan_max_credentials") {
-            if let Ok(mut state) = self.state.lock() {
-                if let Some(v) = state.vault.as_ref() {
-                    let mut next = v.clone();
-                    next.set_plan_max_credentials(field.as_i64());
-                    let _ = commit(&mut state, next);
-                }
-            }
-        }
+        let me = self.authed_api(http, "GET", ME_ROUTE, None, |state, me| {
+            remember_me(state, me, true)
+        })?;
         Ok(me.to_string())
     }
 
@@ -1445,7 +1970,7 @@ impl Core {
     ) -> Result<String, CoreError> {
         let path = format!("{PHONES_ROUTE}/{}/pin", parse_id(&id)?);
         let body = json!({ "pin": pin, "password": password });
-        self.authed_api(&self.api_client(http, false), "PATCH", &path, Some(&body))
+        self.authed_api(http, "PATCH", &path, Some(&body), |_, _| {})
             .map(|v| v.to_string())
     }
 
@@ -1457,7 +1982,7 @@ impl Core {
     ) -> Result<String, CoreError> {
         let path = format!("{PHONES_ROUTE}/{}/reveal", parse_id(&id)?);
         let body = json!({ "password": password });
-        self.authed_api(&self.api_client(http, false), "POST", &path, Some(&body))
+        self.authed_api(http, "POST", &path, Some(&body), |_, _| {})
             .map(|v| v.to_string())
     }
 
@@ -1469,7 +1994,7 @@ impl Core {
     ) -> Result<String, CoreError> {
         let path = format!("{PHONES_ROUTE}/{}/credential", parse_id(&id)?);
         let body = json!({ "totp_credential_ids": csv });
-        self.authed_api(&self.api_client(http, false), "PATCH", &path, Some(&body))
+        self.authed_api(http, "PATCH", &path, Some(&body), |_, _| {})
             .map(|v| v.to_string())
     }
 }
@@ -1484,16 +2009,17 @@ mod tests {
     use super::*;
     use crate::client::ClientKind;
     use crate::core::tests::host_in;
-    use crate::dto::CredentialInput;
+    use crate::core::Reauth;
+    use crate::dto::{CredentialInput, CredentialPatch};
     use crate::http::fake::{plain, FakeHttp};
     use crate::http::{HttpRequest, HttpResponse};
-    use crate::policy::StoredClientPolicy;
+    use crate::policy::test_trust::PolicySigner;
     use crate::transport::{
         generate_keypair, request_aad, response_aad, server_open_request, server_seal_response,
         NONCE_HEADER, SEALED_V1, TRANSPORT_HEADER,
     };
     use crate::vault::OrgCollection;
-    use crate::vault::{save_faults, SaveStep, SavedFile};
+    use crate::vault::{save_faults, CreateState, SaveStep, SavedFile};
 
     const SERVER: &str = "https://shesh.example.test";
 
@@ -1564,19 +2090,23 @@ mod tests {
     }
 
     struct Linked {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         core: Arc<Core>,
         wire: Wire,
         token: String,
+        password: String,
+        user_id: String,
     }
 
     fn linked(kind: ClientKind) -> Linked {
         let dir = tempfile::tempdir().unwrap();
         let core = Arc::new(Core::new(host_in(dir.path(), kind)));
-        core.vault_create(random_id()).unwrap();
+        let password = random_id();
+        core.vault_create(password.clone()).unwrap();
         let server_keys = generate_keypair();
         let device = generate_keypair();
         let token = random_id();
+        let user_id = random_id();
         let device_public = device.public_key.clone();
         let server_public = server_keys.public_key.clone();
         let stored_token = token.clone();
@@ -1587,6 +2117,7 @@ mod tests {
                 Some("user@example.com".into()),
                 None,
             );
+            v.set_linked_user_id(Some(user_id.clone()));
             v.set_transport_device_keys(device.private_key, device.public_key);
             v.set_transport_server_public_key(server_public);
             Ok(((), true))
@@ -1594,7 +2125,7 @@ mod tests {
         .unwrap();
         let install_id = core.install_state().unwrap().install_id;
         Linked {
-            _dir: dir,
+            dir,
             core,
             wire: Wire {
                 kind,
@@ -1603,7 +2134,67 @@ mod tests {
                 install_id,
             },
             token,
+            password,
+            user_id,
         }
+    }
+
+    fn relock(core: &Core, password: &str) {
+        core.vault_lock().unwrap();
+        core.vault_unlock(password.to_string()).unwrap();
+    }
+
+    fn reopened(account: &Linked) -> Core {
+        let core = Core::new(host_in(account.dir.path(), account.wire.kind));
+        core.vault_unlock(account.password.clone()).unwrap();
+        core
+    }
+
+    fn held_across_a_lock_until_a_save_succeeds(
+        account: &Linked,
+        restricted: impl Fn(&Core) -> bool,
+    ) {
+        assert!(restricted(&account.core));
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+        relock(&account.core, &account.password);
+        assert!(restricted(&account.core));
+        assert!(!restricted(&reopened(account)));
+
+        relock(&account.core, &account.password);
+        assert!(restricted(&account.core));
+        assert!(account
+            .core
+            .lock_state()
+            .unwrap()
+            .pending_restrictions
+            .is_empty());
+        assert!(restricted(&reopened(account)));
+    }
+
+    fn with_vault<T>(core: &Core, read: impl FnOnce(&Vault) -> T) -> T {
+        read(core.lock_state().unwrap().vault.as_ref().unwrap())
+    }
+
+    fn org_member(account: &Linked, shared_id: &str) {
+        account
+            .core
+            .edit(|v| {
+                v.add_credential(credential("Shared", Some(shared_id.to_string()), true));
+                v.data_mut().org_collections.push(OrgCollection {
+                    id: random_id(),
+                    name: "Team".into(),
+                });
+                v.set_client_policy(Some(StoredClientPolicy {
+                    payload: None,
+                    fail_closed: true,
+                }));
+                Ok(((), true))
+            })
+            .unwrap();
+    }
+
+    fn holds_shared_codes(core: &Core) -> bool {
+        with_vault(core, |v| v.list_credentials().iter().any(|c| c.is_shared))
     }
 
     fn unlocked(kind: ClientKind) -> (tempfile::TempDir, Arc<Core>) {
@@ -1611,6 +2202,10 @@ mod tests {
         let core = Arc::new(Core::new(host_in(dir.path(), kind)));
         core.vault_create(random_id()).unwrap();
         (dir, core)
+    }
+
+    fn unreachable() -> FakeHttp {
+        FakeHttp::answering(|_| Err(HttpError::Unreachable))
     }
 
     fn lock_is_free(core: &Core) {
@@ -1679,6 +2274,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: Some(1),
             pending: PendingEdits::default(),
+            create_attempt: None,
         }
     }
 
@@ -2077,6 +2673,7 @@ mod tests {
                     "access_token": answer_access,
                     "email": "user@example.com",
                     "language": "he",
+                    "user_id": random_id(),
                     "transport_server_public_key": server_public,
                 });
                 let device = answer_device.lock().unwrap().clone().unwrap();
@@ -2105,7 +2702,7 @@ mod tests {
                 }
             );
 
-            let status = core.link_finalize().unwrap();
+            let status = core.link_finalize(&http).unwrap();
             assert!(status.linked && !status.needs_reauth);
             assert_eq!(status.server_url.as_deref(), Some(SERVER));
             assert_eq!(status.email.as_deref(), Some("user@example.com"));
@@ -2123,7 +2720,7 @@ mod tests {
                 );
             }
             assert_eq!(code(core.link_poll(&http)), "no_pending_link");
-            assert_eq!(code(core.link_finalize()), "no_pending_link");
+            assert_eq!(code(core.link_finalize(&http)), "no_pending_link");
 
             let sent = http.sent();
             assert_eq!(sent.len(), 2);
@@ -2141,8 +2738,14 @@ mod tests {
 
     #[test]
     fn a_link_that_cannot_start_says_why() {
-        let (_dir, core) = unlocked(ClientKind::Desktop);
         let never = FakeHttp::answering(|_| Ok(plain(200, "{}")));
+        let empty = tempfile::tempdir().unwrap();
+        let without_vault = Core::new(host_in(empty.path(), ClientKind::Desktop));
+        assert_eq!(
+            code(without_vault.link_start(&never, Some(SERVER.into()))),
+            "locked"
+        );
+        let (_dir, core) = unlocked(ClientKind::Desktop);
         assert_eq!(
             code(core.link_start(&never, Some("http://shesh.example.test".into()))),
             "server_url_insecure"
@@ -2202,7 +2805,7 @@ mod tests {
             Ok(plain(200, &envelope.to_string()))
         });
         assert_eq!(code(core.link_poll(&forged)), "link_transport_failed");
-        assert_eq!(code(core.link_finalize()), "no_pending_link");
+        assert_eq!(code(core.link_finalize(&forged)), "no_pending_link");
         assert!(!core.link_status().unwrap().linked);
     }
 
@@ -2324,8 +2927,9 @@ mod tests {
     }
 
     #[test]
-    fn an_unlink_whose_save_failed_keeps_the_link_and_reports_the_error() {
+    fn an_unlink_whose_save_failed_is_applied_and_held_until_a_save_succeeds() {
         let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Local");
         let http = FakeHttp::answering(|_| {
             save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
             Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
@@ -2333,8 +2937,456 @@ mod tests {
 
         assert_eq!(code(account.core.sync_now(&http, false)), "io_error");
 
-        assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+        assert!(account.core.take_account_unlinked().unwrap().is_some());
+        held_across_a_lock_until_a_save_succeeds(&account, |core| {
+            !core.link_status().unwrap().linked
+        });
+        assert_eq!(labels(&account.core), ["Local"]);
+    }
+
+    #[test]
+    fn a_denial_whose_save_failed_is_applied_and_held_until_a_save_succeeds() {
+        let account = linked(ClientKind::Desktop);
+        org_member(&account, &random_id());
+        let http = FakeHttp::answering(|_| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            Ok(plain(403, r#"{"detail":"account_suspended"}"#))
+        });
+
+        assert_eq!(code(account.core.sync_now(&http, false)), "io_error");
+
+        held_across_a_lock_until_a_save_succeeds(&account, |core| {
+            with_vault(core, |v| {
+                v.server_denied() && v.org_collections().is_empty()
+            }) && !holds_shared_codes(core)
+        });
+    }
+
+    #[test]
+    fn a_revocation_whose_save_failed_is_applied_and_held_until_a_save_succeeds() {
+        let account = linked(ClientKind::Desktop);
+        org_member(&account, &random_id());
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            let mut body = pull_body(Vec::new());
+            body["org_access"] = json!("revoked");
+            Ok(wire.sealed(req, 200, &body))
+        });
+
+        assert_eq!(code(account.core.sync_now(&http, false)), "io_error");
+
+        held_across_a_lock_until_a_save_succeeds(&account, |core| {
+            !holds_shared_codes(core) && with_vault(core, |v| v.org_collections().is_empty())
+        });
         assert!(account.core.link_status().unwrap().linked);
+    }
+
+    #[test]
+    fn a_later_sync_of_the_same_link_lifts_an_unsaved_denial() {
+        let account = linked(ClientKind::Desktop);
+        org_member(&account, &random_id());
+        let denied = FakeHttp::answering(|_| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            Ok(plain(403, r#"{"detail":"account_suspended"}"#))
+        });
+        assert_eq!(code(account.core.sync_now(&denied, false)), "io_error");
+        let wire = account.wire.clone();
+        let answered = FakeHttp::answering(move |req| {
+            if path_of(req) == ME_ROUTE {
+                return Ok(wire.sealed(req, 200, &json!({})));
+            }
+            Ok(wire.sealed(req, 200, &pull_body(Vec::new())))
+        });
+
+        assert_eq!(
+            account.core.sync_now(&answered, true).unwrap().errors,
+            Vec::<String>::new()
+        );
+
+        assert!(account
+            .core
+            .lock_state()
+            .unwrap()
+            .pending_restrictions
+            .is_empty());
+        relock(&account.core, &account.password);
+        assert!(!with_vault(&account.core, |v| v.server_denied()));
+    }
+
+    fn approved_pending_link(access: &str) -> PendingLink {
+        let device = generate_keypair();
+        PendingLink {
+            server_url: SERVER.to_string(),
+            token: random_id(),
+            started_at: now_unix() as i64,
+            install_id: random_id(),
+            transport_private_key: device.private_key,
+            transport_public_key: device.public_key,
+            access_token: Some(access.to_string()),
+            email: Some("user@example.com".into()),
+            language: None,
+            transport_server_public_key: Some(generate_keypair().public_key),
+            expected_user_id: None,
+            user_id: None,
+        }
+    }
+
+    fn seed_pending_link(core: &Core, pending: PendingLink) {
+        core.edit(|v| {
+            v.set_pending_link(Some(pending));
+            Ok(((), true))
+        })
+        .unwrap();
+    }
+
+    fn link_again(core: &Core) {
+        seed_pending_link(core, approved_pending_link(&random_id()));
+        core.link_finalize(&unreachable()).unwrap();
+    }
+
+    fn deny_from_another_operation(core: &Core) {
+        let other = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        let op = Operation::new(core, &other, &core.lock_state().unwrap());
+        core.apply_account_denied(&op).unwrap();
+    }
+
+    #[test]
+    fn a_lock_during_a_pull_applies_nothing_from_its_answer() {
+        for unlock_again in [false, true] {
+            let account = linked(ClientKind::Desktop);
+            add_local(&account.core, "Local");
+            let remote = random_id();
+            let wire = account.wire.clone();
+            let core = Arc::clone(&account.core);
+            let password = account.password.clone();
+            let http = FakeHttp::answering(move |req| {
+                core.vault_lock().unwrap();
+                if unlock_again {
+                    core.vault_unlock(password.clone()).unwrap();
+                }
+                Ok(wire.sealed(
+                    req,
+                    200,
+                    &pull_body(vec![server_credential(&remote, "Remote")]),
+                ))
+            });
+
+            let report = account.core.sync_now(&http, false);
+
+            if !unlock_again {
+                account.core.vault_unlock(account.password.clone()).unwrap();
+            }
+            assert_eq!(labels(&account.core), ["Local"]);
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                vec!["GET /api/v1/desktop/sync".to_string()]
+            );
+            assert!(report.unwrap().skipped);
+            let status = account.core.link_status().unwrap();
+            assert_eq!(status.last_sync_at, None);
+            assert!(!status.offline);
+            let wire = account.wire.clone();
+            let quiet = FakeHttp::answering(move |req| {
+                if path_of(req) == CREDENTIALS_ROUTE {
+                    return Ok(wire.sealed(req, 201, &json!({ "id": random_id() })));
+                }
+                Ok(wire.sealed(req, 200, &pull_body(Vec::new())))
+            });
+            assert!(!account.core.sync_now(&quiet, false).unwrap().skipped);
+        }
+    }
+
+    #[test]
+    fn a_lock_during_a_push_stops_the_run_and_its_confirmed_create_is_not_sent_again() {
+        for echoes in ECHOES {
+            let account = linked(ClientKind::Desktop);
+            let first = add_local(&account.core, "First");
+            let second = add_local(&account.core, "Second");
+            let server = CodeServer::new(&account, echoes);
+            let (inner, core, password) = (
+                server.clone(),
+                Arc::clone(&account.core),
+                account.password.clone(),
+            );
+            let http = FakeHttp::answering(move |req| {
+                let answer = inner.answer(req);
+                if path_of(req) == CREDENTIALS_ROUTE {
+                    relock(&core, &password);
+                }
+                answer
+            });
+
+            let report = account.core.sync_now(&http, false);
+
+            assert_eq!(
+                sent_lines(&http),
+                vec![
+                    "GET /api/v1/desktop/sync".to_string(),
+                    format!("POST {CREDENTIALS_ROUTE}"),
+                ]
+            );
+            assert!(report.unwrap().skipped);
+            let confirmed = server.rows()[0].clone();
+            let first_reference = confirmed["client_reference"].as_str().unwrap().to_string();
+            let unsettled = stored(&account.core, &first).unwrap();
+            assert_eq!(unsettled.server_id, None);
+            assert_eq!(unsettled.client_reference(), Some(first_reference.as_str()));
+            let second_reference = stored(&account.core, &second)
+                .unwrap()
+                .client_reference()
+                .unwrap()
+                .to_string();
+
+            let next = server.http();
+            let report = account.core.sync_now(&next, true).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new());
+            if echoes {
+                assert_eq!(server.references_sent(&next), vec![second_reference]);
+                assert_eq!(server.rows().len(), 2);
+                assert_eq!(
+                    stored(&account.core, &first).unwrap().server_id.as_deref(),
+                    confirmed["id"].as_str()
+                );
+                assert_eq!(labels(&account.core), ["First", "Second"]);
+            } else {
+                assert_eq!(
+                    server.references_sent(&next),
+                    vec![first_reference, second_reference]
+                );
+                assert_eq!(server.rows().len(), 3);
+                assert_eq!(labels(&account.core), ["First", "First", "Second"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stale_unlink_answer_wipes_nothing() {
+        let link_starts = |core: &Core| {
+            let token = random_id();
+            let start = FakeHttp::answering(move |_| {
+                Ok(plain(200, &json!({ "token": token }).to_string()))
+            });
+            core.link_start(&start, Some(SERVER.into())).unwrap();
+        };
+        let relocks = |core: &Core, password: &str| relock(core, password);
+        for interrupt in [0, 1] {
+            let account = linked(ClientKind::Desktop);
+            let core = Arc::clone(&account.core);
+            let password = account.password.clone();
+            let http = FakeHttp::answering(move |_| {
+                if interrupt == 0 {
+                    relocks(&core, &password);
+                } else {
+                    link_starts(&core);
+                }
+                Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
+            });
+
+            let report = account.core.sync_now(&http, false);
+
+            assert!(account.core.link_status().unwrap().linked);
+            assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+            assert!(report.unwrap().skipped);
+        }
+    }
+
+    #[test]
+    fn a_token_refreshed_across_a_lock_and_unlock_is_kept_for_the_same_link() {
+        let account = linked(ClientKind::Desktop);
+        let fresh = random_id();
+        let wire = account.wire.clone();
+        let old = account.token.clone();
+        let core = Arc::clone(&account.core);
+        let password = account.password.clone();
+        let answer_fresh = fresh.clone();
+        let http = FakeHttp::answering(move |req| {
+            if path_of(req) == ClientKind::Desktop.link_refresh_route() {
+                relock(&core, &password);
+                return Ok(wire.sealed(req, 200, &json!({ "access_token": answer_fresh })));
+            }
+            if req.header("Authorization") == Some(format!("Bearer {old}").as_str()) {
+                return Ok(plain(401, r#"{"detail":"invalid_token"}"#));
+            }
+            Ok(wire.sealed(req, 200, &pull_body(Vec::new())))
+        });
+
+        assert!(account.core.sync_now(&http, false).unwrap().skipped);
+
+        assert_eq!(access_token(&account.core), fresh);
+        relock(&account.core, &account.password);
+        assert_eq!(access_token(&account.core), fresh);
+    }
+
+    #[test]
+    fn a_disconnect_during_a_pending_relink_forgets_the_pending_link() {
+        let account = linked(ClientKind::Desktop);
+        let token = random_id();
+        let start =
+            FakeHttp::answering(move |_| Ok(plain(200, &json!({ "token": token }).to_string())));
+        account
+            .core
+            .link_start(&start, Some(SERVER.into()))
+            .unwrap();
+        assert!(account.core.pending_link().unwrap().is_some());
+
+        let down = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        account.core.link_disconnect(&down).unwrap();
+
+        assert_eq!(account.core.pending_link().unwrap(), None);
+        relock(&account.core, &account.password);
+        assert_eq!(account.core.pending_link().unwrap(), None);
+    }
+
+    #[test]
+    fn a_stale_unlink_after_a_new_link_keeps_it_and_the_offline_backoff() {
+        let account = linked(ClientKind::Desktop);
+        let offline = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        assert!(account.core.sync_now(&offline, false).unwrap().offline);
+        let before = account.core.link_status().unwrap();
+        let core = Arc::clone(&account.core);
+        let http = FakeHttp::answering(move |_| {
+            let down = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+            core.link_disconnect(&down).unwrap();
+            link_again(&core);
+            Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
+        });
+
+        let report = account.core.sync_now(&http, true);
+
+        let after = account.core.link_status().unwrap();
+        assert!(after.linked && after.offline);
+        assert_eq!(after.next_retry_at, before.next_retry_at);
+        assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+        assert!(report.unwrap().skipped);
+    }
+
+    #[test]
+    fn a_revoking_pull_keeps_its_own_run_going() {
+        let account = linked(ClientKind::Desktop);
+        org_member(&account, &random_id());
+        let local = add_local(&account.core, "Local");
+        let created = random_id();
+        let wire = account.wire.clone();
+        let answer_created = created.clone();
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == ClientKind::Desktop.sync_route() {
+                let mut body = pull_body(Vec::new());
+                body["org_access"] = json!("revoked");
+                return Ok(wire.sealed(req, 200, &body));
+            }
+            if path == CREDENTIALS_ROUTE {
+                return Ok(wire.sealed(req, 201, &json!({ "id": answer_created })));
+            }
+            Ok(wire.sealed(req, 200, &json!({})))
+        });
+
+        let report = account.core.sync_now(&http, false).unwrap();
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert!(!report.skipped);
+        assert_eq!((report.deleted, report.pushed), (1, 1));
+        assert!(!holds_shared_codes(&account.core));
+        let server_id = with_vault(&account.core, |v| {
+            v.list_credentials()
+                .iter()
+                .find(|c| c.id.to_string() == local)
+                .and_then(|c| c.server_id.clone())
+        });
+        assert_eq!(server_id, Some(created));
+        assert!(account.core.link_status().unwrap().last_sync_at.is_some());
+    }
+
+    #[test]
+    fn a_stale_heartbeat_keeps_the_offline_backoff() {
+        let account = linked(ClientKind::Desktop);
+        let offline = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        assert!(account.core.sync_now(&offline, false).unwrap().offline);
+        let before = account.core.link_status().unwrap();
+        account.core.lock_state().unwrap().last_server_contact = 0;
+        let wire = account.wire.clone();
+        let core = Arc::clone(&account.core);
+        let password = account.password.clone();
+        let http = FakeHttp::answering(move |req| {
+            relock(&core, &password);
+            Ok(wire.sealed(req, 200, &json!({})))
+        });
+
+        assert!(account.core.heartbeat_tick(&http));
+
+        let after = account.core.link_status().unwrap();
+        assert!(after.offline);
+        assert_eq!(after.next_retry_at, before.next_retry_at);
+    }
+
+    #[test]
+    fn a_stale_denial_denies_nothing() {
+        let account = linked(ClientKind::Desktop);
+        org_member(&account, &random_id());
+        let core = Arc::clone(&account.core);
+        let password = account.password.clone();
+        let http = FakeHttp::answering(move |_| {
+            relock(&core, &password);
+            Ok(plain(403, r#"{"detail":"account_suspended"}"#))
+        });
+
+        let report = account.core.sync_now(&http, false);
+
+        assert!(!with_vault(&account.core, |v| v.server_denied()));
+        assert!(holds_shared_codes(&account.core));
+        assert!(report.unwrap().skipped);
+    }
+
+    #[test]
+    fn a_pull_that_started_before_a_denial_cannot_bring_back_what_it_removed() {
+        let account = linked(ClientKind::Desktop);
+        let shared_id = random_id();
+        org_member(&account, &shared_id);
+        let wire = account.wire.clone();
+        let core = Arc::clone(&account.core);
+        let http = FakeHttp::answering(move |req| {
+            deny_from_another_operation(&core);
+            let mut shared = server_credential(&shared_id, "Shared");
+            shared["is_shared"] = json!(true);
+            let mut body = pull_body(vec![shared]);
+            body["org_access"] = json!("active");
+            Ok(wire.sealed(req, 200, &body))
+        });
+
+        let report = account.core.sync_now(&http, false);
+
+        assert!(with_vault(&account.core, |v| v.server_denied()));
+        assert!(!holds_shared_codes(&account.core));
+        assert_eq!(http.sent().len(), 1);
+        assert!(report.unwrap().skipped);
+    }
+
+    #[test]
+    fn account_and_link_calls_that_went_stale_are_skipped() {
+        let account = linked(ClientKind::Desktop);
+        let wire = account.wire.clone();
+        let core = Arc::clone(&account.core);
+        let password = account.password.clone();
+        let http = FakeHttp::answering(move |req| {
+            relock(&core, &password);
+            if path_of(req) == ClientKind::Desktop.devices_route() {
+                return Ok(wire.sealed(req, 200, &json!([])));
+            }
+            Ok(wire.sealed(req, 200, &json!({ "plan_max_credentials": 3 })))
+        });
+
+        let info = account.core.account_info(&http);
+        assert_eq!(
+            account.core.link_status().unwrap().plan_max_credentials,
+            None
+        );
+        assert_eq!(code(info), "operation_skipped");
+        assert_eq!(code(account.core.phones_list(&http)), "operation_skipped");
+        let disconnect = account.core.link_disconnect(&http);
+        assert!(account.core.link_status().unwrap().linked);
+        assert_eq!(code(disconnect), "operation_skipped");
     }
 
     #[test]
@@ -2393,32 +3445,17 @@ mod tests {
     #[test]
     fn a_finalize_saved_before_the_directory_sync_failed_ends_the_pending_link() {
         let (_dir, core) = unlocked(ClientKind::Desktop);
-        let device = generate_keypair();
-        let server_keys = generate_keypair();
         let access = random_id();
-        {
-            let mut state = core.lock_state().unwrap();
-            state.needs_reauth = true;
-            state.pending_link = Some(PendingLink {
-                server_url: SERVER.to_string(),
-                token: random_id(),
-                access_token: Some(access.clone()),
-                email: Some("user@example.com".into()),
-                language: None,
-                install_id: random_id(),
-                transport_private_key: device.private_key,
-                transport_public_key: device.public_key,
-                transport_server_public_key: Some(server_keys.public_key),
-            });
-        }
+        seed_pending_link(&core, approved_pending_link(&access));
+        core.lock_state().unwrap().needs_reauth = true;
 
         save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
-        assert_eq!(code(core.link_finalize()), "io_error");
+        assert_eq!(code(core.link_finalize(&unreachable())), "io_error");
 
         let status = core.link_status().unwrap();
         assert!(status.linked && !status.needs_reauth);
         assert_eq!(access_token(&core), access);
-        assert_eq!(code(core.link_finalize()), "no_pending_link");
+        assert_eq!(code(core.link_finalize(&unreachable())), "no_pending_link");
     }
 
     #[test]
@@ -2434,6 +3471,31 @@ mod tests {
         let status = account.core.link_status().unwrap();
         assert!(!status.linked && !status.needs_reauth);
         assert_eq!(account.core.update_base(), DEFAULT_SERVER_URL);
+    }
+
+    #[test]
+    fn a_disconnect_whose_save_failed_is_applied_and_held_until_a_save_succeeds() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Local");
+        account
+            .core
+            .edit(|v| {
+                v.add_credential(credential("Synced", Some(random_id()), false));
+                Ok(((), true))
+            })
+            .unwrap();
+        let http = FakeHttp::answering(|_| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            Err(HttpError::Unreachable)
+        });
+
+        assert_eq!(code(account.core.link_disconnect(&http)), "io_error");
+
+        assert_eq!(labels(&account.core), ["Local"]);
+        assert_eq!(account.core.update_base(), DEFAULT_SERVER_URL);
+        held_across_a_lock_until_a_save_succeeds(&account, |core| {
+            !core.link_status().unwrap().linked && labels(core) == ["Local"]
+        });
     }
 
     #[test]
@@ -3090,5 +4152,2145 @@ mod tests {
             ),
             ["credentials_kept", "credentials_removed", "folders_removed"]
         );
+    }
+
+    fn start_link(core: &Core, token: &str) {
+        let token = token.to_string();
+        let start =
+            FakeHttp::answering(move |_| Ok(plain(200, &json!({ "token": token }).to_string())));
+        core.link_start(&start, Some(SERVER.into())).unwrap();
+    }
+
+    fn pending_wire(core: &Core, kind: ClientKind) -> Wire {
+        Wire {
+            kind,
+            server_private: generate_keypair().private_key,
+            device_public: with_vault(core, |v| {
+                v.pending_link().unwrap().transport_public_key.clone()
+            }),
+            install_id: core.install_state().unwrap().install_id,
+        }
+    }
+
+    fn approval(access: &str) -> Value {
+        json!({
+            "connected": true,
+            "access_token": access,
+            "email": "user@example.com",
+            "language": "he",
+            "transport_server_public_key": generate_keypair().public_key,
+        })
+    }
+
+    fn age_pending_link(core: &Core, seconds: i64) {
+        core.edit(|v| {
+            let mut pending = v.pending_link().unwrap().clone();
+            pending.started_at = now_unix() as i64 - seconds;
+            v.set_pending_link(Some(pending));
+            Ok(((), true))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_pending_link_survives_a_restart_and_finishes_there() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let dir = tempfile::tempdir().unwrap();
+            let password = random_id();
+            let reopen = || {
+                let core = Core::new(host_in(dir.path(), kind));
+                core.vault_unlock(password.clone()).unwrap();
+                core
+            };
+            let first = Core::new(host_in(dir.path(), kind));
+            first.vault_create(password.clone()).unwrap();
+            let token = random_id();
+            start_link(&first, &token);
+            drop(first);
+
+            let core = Core::new(host_in(dir.path(), kind));
+            assert_eq!(code(core.pending_link()), "locked");
+            core.vault_unlock(password.clone()).unwrap();
+            let pending = core.pending_link().unwrap().unwrap();
+            assert_eq!(pending.server_url, SERVER);
+            assert_eq!(pending.connect_url, kind.approval_url(SERVER, &token));
+            assert!((now_unix() as i64 - pending.started_at) < 60);
+            let access = random_id();
+            let wire = pending_wire(&core, kind);
+            let answer = approval(&access);
+            let http = FakeHttp::answering(move |req| Ok(wire.sealed(req, 200, &answer)));
+            assert!(core.link_poll(&http).unwrap().connected);
+            drop(core);
+
+            let core = reopen();
+            let consumed =
+                FakeHttp::answering(|_| Ok(plain(200, r#"{"connected":false,"expired":true}"#)));
+            assert!(core.link_poll(&consumed).unwrap().connected);
+            assert!(consumed.sent().is_empty());
+            let status = core.link_finalize(&unreachable()).unwrap();
+            assert!(status.linked);
+            assert_eq!(access_token(&core), access);
+            assert_eq!(core.pending_link().unwrap(), None);
+            assert!(reopen().link_status().unwrap().linked);
+        }
+    }
+
+    #[test]
+    fn account_operations_wait_while_a_link_is_pending_and_resume_after_a_cancel() {
+        let account = linked(ClientKind::Desktop);
+        let offline = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        assert!(account.core.sync_now(&offline, false).unwrap().offline);
+        let before = account.core.link_status().unwrap();
+        start_link(&account.core, &random_id());
+        account.core.lock_state().unwrap().last_server_contact = 0;
+        let phone = random_id();
+        let http = FakeHttp::answering(|_| Ok(plain(200, "{}")));
+
+        assert_eq!(
+            code(account.core.sync_now(&http, true)),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert_eq!(code(account.core.account_info(&http)), LINK_IN_PROGRESS_ERR);
+        assert_eq!(code(account.core.phones_list(&http)), LINK_IN_PROGRESS_ERR);
+        assert_eq!(
+            code(
+                account
+                    .core
+                    .phone_update_pin(&http, phone.clone(), random_id(), random_id())
+            ),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert_eq!(
+            code(
+                account
+                    .core
+                    .phone_reveal_pin(&http, phone.clone(), random_id())
+            ),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert_eq!(
+            code(account.core.phone_set_credentials(&http, phone, None)),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert!(!account.core.heartbeat_tick(&http));
+
+        assert!(http.sent().is_empty());
+        let after = account.core.link_status().unwrap();
+        assert!(after.linked && after.offline);
+        assert_eq!(after.next_retry_at, before.next_retry_at);
+
+        account.core.link_cancel().unwrap();
+        assert_eq!(account.core.pending_link().unwrap(), None);
+        let wire = account.wire.clone();
+        let answered = FakeHttp::answering(move |req| Ok(wire.sealed(req, 200, &json!({}))));
+        account.core.account_info(&answered).unwrap();
+        account.core.lock_state().unwrap().last_server_contact = 0;
+        assert!(account.core.heartbeat_tick(&answered));
+        assert_eq!(answered.sent().len(), 2);
+    }
+
+    #[test]
+    fn a_pending_link_without_an_answer_lapses_after_its_window() {
+        let account = linked(ClientKind::Desktop);
+        let wire = account.wire.clone();
+        let answered = FakeHttp::answering(move |req| Ok(wire.sealed(req, 200, &json!({}))));
+        start_link(&account.core, &random_id());
+
+        age_pending_link(&account.core, PENDING_LINK_WINDOW_SECONDS - 60);
+        assert!(account.core.pending_link().unwrap().is_some());
+        assert_eq!(
+            code(account.core.account_info(&answered)),
+            LINK_IN_PROGRESS_ERR
+        );
+
+        age_pending_link(&account.core, PENDING_LINK_WINDOW_SECONDS);
+        assert_eq!(account.core.pending_link().unwrap(), None);
+        account.core.account_info(&answered).unwrap();
+        assert_eq!(answered.sent().len(), 1);
+        let never = FakeHttp::answering(|_| Ok(plain(200, "{}")));
+        assert_eq!(code(account.core.link_poll(&never)), LINK_EXPIRED_ERR);
+        assert_eq!(code(account.core.link_poll(&never)), "no_pending_link");
+        assert!(never.sent().is_empty());
+
+        let access = random_id();
+        let mut approved = approved_pending_link(&access);
+        approved.started_at -= 10 * PENDING_LINK_WINDOW_SECONDS;
+        approved.expected_user_id = Some(account.user_id.clone());
+        approved.user_id = Some(account.user_id.clone());
+        seed_pending_link(&account.core, approved);
+        assert!(account.core.pending_link().unwrap().is_some());
+        account.core.link_finalize(&unreachable()).unwrap();
+        assert_eq!(access_token(&account.core), access);
+    }
+
+    #[test]
+    fn only_a_definite_check_answer_ends_a_pending_link() {
+        for (answer, ends) in [
+            (r#"{"connected":false,"expired":true}"#, true),
+            (r#"{"connected":false,"expired":false}"#, false),
+            (r#"{"connected":false}"#, false),
+            (r#"{"connected":true}"#, false),
+        ] {
+            let (_dir, core) = unlocked(ClientKind::Desktop);
+            start_link(&core, &random_id());
+            let http = FakeHttp::answering(move |_| Ok(plain(200, answer)));
+
+            let polled = core.link_poll(&http);
+
+            if ends {
+                assert_eq!(code(polled), LINK_EXPIRED_ERR);
+                assert_eq!(core.pending_link().unwrap(), None);
+                assert_eq!(code(core.account_info(&http)), "not_linked");
+            } else {
+                assert!(!polled.unwrap().connected);
+                assert!(core.pending_link().unwrap().is_some());
+                assert_eq!(code(core.account_info(&http)), LINK_IN_PROGRESS_ERR);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancel_voids_the_link_start_and_the_poll_it_overlaps() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        let token = random_id();
+        let canceller = Arc::clone(&core);
+        let start = FakeHttp::answering(move |_| {
+            canceller.link_cancel().unwrap();
+            Ok(plain(200, &json!({ "token": token }).to_string()))
+        });
+        assert_eq!(
+            code(core.link_start(&start, Some(SERVER.into()))),
+            "operation_skipped"
+        );
+        assert_eq!(core.pending_link().unwrap(), None);
+
+        start_link(&core, &random_id());
+        let wire = pending_wire(&core, ClientKind::Desktop);
+        let answer = approval(&random_id());
+        let canceller = Arc::clone(&core);
+        let http = FakeHttp::answering(move |req| {
+            canceller.link_cancel().unwrap();
+            Ok(wire.sealed(req, 200, &answer))
+        });
+
+        assert_eq!(code(core.link_poll(&http)), "operation_skipped");
+
+        assert_eq!(core.pending_link().unwrap(), None);
+        assert_eq!(code(core.link_finalize(&unreachable())), "no_pending_link");
+        assert!(!core.link_status().unwrap().linked);
+    }
+
+    #[test]
+    fn a_poll_answer_for_another_link_token_applies_nothing() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        start_link(&core, &random_id());
+        let wire = pending_wire(&core, ClientKind::Desktop);
+        let answer = approval(&random_id());
+        let newer = random_id();
+        let restarter = Arc::clone(&core);
+        let restart_token = newer.clone();
+        let http = FakeHttp::answering(move |req| {
+            start_link(&restarter, &restart_token);
+            Ok(wire.sealed(req, 200, &answer))
+        });
+
+        assert_eq!(code(core.link_poll(&http)), "operation_skipped");
+
+        assert_eq!(
+            core.pending_link().unwrap().unwrap().connect_url,
+            ClientKind::Desktop.approval_url(SERVER, &newer)
+        );
+        assert_eq!(code(core.link_finalize(&unreachable())), "no_pending_link");
+        assert!(!core.link_status().unwrap().linked);
+    }
+
+    #[test]
+    fn a_late_expired_answer_keeps_an_approval_already_saved() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        start_link(&core, &random_id());
+        let access = random_id();
+        let approver = Arc::clone(&core);
+        let saved_access = access.clone();
+        let http = FakeHttp::answering(move |_| {
+            approver
+                .edit(|v| {
+                    let mut pending = v.pending_link().unwrap().clone();
+                    pending.access_token = Some(saved_access.clone());
+                    v.set_pending_link(Some(pending));
+                    Ok(((), true))
+                })
+                .unwrap();
+            Ok(plain(200, r#"{"connected":false,"expired":true}"#))
+        });
+
+        assert_eq!(code(core.link_poll(&http)), "operation_skipped");
+
+        assert!(core.link_finalize(&unreachable()).unwrap().linked);
+        assert_eq!(access_token(&core), access);
+    }
+
+    #[test]
+    fn a_link_start_whose_save_failed_returns_no_approval_url() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        let token = random_id();
+        let http = FakeHttp::answering(move |_| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            Ok(plain(200, &json!({ "token": token }).to_string()))
+        });
+
+        assert_eq!(
+            code(core.link_start(&http, Some(SERVER.into()))),
+            "io_error"
+        );
+
+        assert_eq!(core.pending_link().unwrap(), None);
+        assert_eq!(code(core.account_info(&http)), "not_linked");
+    }
+
+    #[test]
+    fn a_sync_that_started_while_the_link_start_waited_for_init_is_skipped() {
+        let account = linked(ClientKind::Desktop);
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let core = Arc::clone(&account.core);
+        let sync = std::thread::spawn(move || {
+            begin_rx.recv().unwrap();
+            let started_tx = Mutex::new(started_tx);
+            let release_rx = Mutex::new(release_rx);
+            let http = FakeHttp::answering(move |_| {
+                let _ = started_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
+            });
+            core.sync_now(&http, true)
+        });
+        let token = random_id();
+        let begin_tx = Mutex::new(begin_tx);
+        let started_rx = Mutex::new(started_rx);
+        let init = FakeHttp::answering(move |_| {
+            begin_tx.lock().unwrap().send(()).unwrap();
+            started_rx.lock().unwrap().recv().unwrap();
+            Ok(plain(200, &json!({ "token": token }).to_string()))
+        });
+
+        account.core.link_start(&init, Some(SERVER.into())).unwrap();
+        release_tx.send(()).unwrap();
+        drop(release_tx);
+        let report = sync.join().unwrap();
+
+        assert!(report.as_ref().is_ok_and(|r| r.skipped), "{report:?}");
+        assert!(account.core.pending_link().unwrap().is_some());
+        assert!(account.core.link_status().unwrap().linked);
+        assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+    }
+
+    #[test]
+    fn a_replaced_device_key_asks_for_a_relink_without_refreshing_or_wiping() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            add_local(&account.core, "Local");
+            account
+                .core
+                .edit(|v| {
+                    v.add_credential(credential("Synced", Some(random_id()), false));
+                    Ok(((), true))
+                })
+                .unwrap();
+            let stale = json!({ "detail": kind.replaced_key_code() }).to_string();
+            let unlinked = json!({ "detail": kind.unlinked_code() }).to_string();
+            let refresh_unlinks = unlinked.clone();
+            let http = FakeHttp::answering(move |req| {
+                if path_of(req) == kind.link_refresh_route() {
+                    return Ok(plain(401, &refresh_unlinks));
+                }
+                Ok(plain(401, &stale))
+            });
+
+            assert_eq!(
+                account.core.sync_now(&http, false).unwrap().errors,
+                ["reauth_required"]
+            );
+            assert!(needs_reauth(&account.core));
+            account.core.lock_state().unwrap().needs_reauth = false;
+            assert_eq!(code(account.core.account_info(&http)), "reauth_required");
+            assert!(needs_reauth(&account.core));
+            assert_eq!(code(account.core.phones_list(&http)), "reauth_required");
+
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                vec![
+                    format!("GET {}", kind.sync_route()),
+                    format!("GET {ME_ROUTE}"),
+                    format!("GET {PHONES_ROUTE}"),
+                ]
+            );
+            assert!(account.core.link_status().unwrap().linked);
+            assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+            assert_eq!(labels(&account.core), ["Local", "Synced"]);
+
+            let gone = FakeHttp::answering(move |_| Ok(plain(401, &unlinked)));
+            assert_eq!(
+                code(account.core.sync_now(&gone, true)),
+                kind.unlinked_code()
+            );
+            assert!(!account.core.link_status().unwrap().linked);
+            assert_eq!(labels(&account.core), ["Local"]);
+        }
+    }
+
+    #[test]
+    fn a_replaced_device_key_in_the_middle_of_a_run_stops_it_and_keeps_the_codes() {
+        for stage in ["folder", "create", "edit", "edit second step", "me"] {
+            let account = linked(ClientKind::Desktop);
+            let kind = account.wire.kind;
+            let synced_id = random_id();
+            account.core.folder_add("Work".into()).unwrap();
+            add_local(&account.core, "Local");
+            account
+                .core
+                .edit(|v| {
+                    let mut edited = credential("Synced", Some(synced_id.clone()), false);
+                    edited.pending.identity = true;
+                    edited.pending.totp = true;
+                    v.add_credential(edited);
+                    Ok(((), true))
+                })
+                .unwrap();
+            let stopping = match stage {
+                "folder" => format!("POST {FOLDERS_ROUTE}"),
+                "create" => format!("POST {CREDENTIALS_ROUTE}"),
+                "edit" => format!("PUT {CREDENTIALS_ROUTE}/{synced_id}"),
+                "edit second step" => format!("POST {CREDENTIALS_ROUTE}/{synced_id}/rotate"),
+                _ => format!("GET {ME_ROUTE}"),
+            };
+            let wire = account.wire.clone();
+            let stale = json!({ "detail": kind.replaced_key_code() }).to_string();
+            let stop_at = stopping.clone();
+            let http = FakeHttp::answering(move |req| {
+                if line(req) == stop_at {
+                    return Ok(plain(401, &stale));
+                }
+                let body = if path_of(req) == kind.sync_route() {
+                    pull_body(vec![server_credential(&synced_id, "Synced before")])
+                } else {
+                    json!({ "id": random_id() })
+                };
+                Ok(wire.sealed(req, 200, &body))
+            });
+
+            let report = account.core.sync_now(&http, true).unwrap();
+
+            assert_eq!(report.errors, ["reauth_required"], "{stage}");
+            assert_eq!(http.sent().last().map(line), Some(stopping), "{stage}");
+            assert!(needs_reauth(&account.core), "{stage}");
+            assert!(account.core.link_status().unwrap().linked, "{stage}");
+            assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+            assert_eq!(labels(&account.core), ["Local", "Synced"], "{stage}");
+        }
+    }
+
+    #[test]
+    fn a_run_stopped_in_the_folder_phase_keeps_its_unsent_codes_not_sent() {
+        for stopped_by in ["replaced key", "cancel"] {
+            let account = linked(ClientKind::Desktop);
+            let kind = account.wire.kind;
+            account.core.folder_add("First".into()).unwrap();
+            account.core.folder_add("Second".into()).unwrap();
+            let id = add_local(&account.core, "Local");
+            let wire = account.wire.clone();
+            let stale = json!({ "detail": kind.replaced_key_code() }).to_string();
+            let folder_posts = Arc::new(Mutex::new(0));
+            let http = FakeHttp::answering(move |req| {
+                if path_of(req) == kind.sync_route() {
+                    return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
+                }
+                assert_eq!(line(req), format!("POST {FOLDERS_ROUTE}"));
+                let mut posts = folder_posts.lock().unwrap();
+                *posts += 1;
+                match (*posts, stopped_by) {
+                    (1, _) => Ok(wire.sealed(req, 200, &json!({ "id": random_id() }))),
+                    (_, "cancel") => Err(HttpError::Cancelled),
+                    _ => Ok(plain(401, &stale)),
+                }
+            });
+
+            let outcome = account.core.sync_now(&http, true);
+
+            match stopped_by {
+                "cancel" => assert_eq!(code(outcome), CANCELLED_ERR),
+                _ => assert_eq!(outcome.unwrap().errors, ["reauth_required"]),
+            }
+            assert_eq!(
+                stored(&account.core, &id).unwrap().create_state(),
+                CreateState::NotSent,
+                "{stopped_by}"
+            );
+            assert_eq!(
+                account.core.list_data().unwrap().folders.len(),
+                2,
+                "{stopped_by}"
+            );
+            assert_eq!(
+                with_vault(&account.core, |v| v
+                    .data()
+                    .folders
+                    .iter()
+                    .filter(|f| f.server_id.is_some())
+                    .count()),
+                1,
+                "{stopped_by}"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum IdFrom {
+        LinkResult,
+        Me,
+    }
+
+    const ID_SOURCES: [IdFrom; 2] = [IdFrom::LinkResult, IdFrom::Me];
+
+    type Answer = Result<HttpResponse, HttpError>;
+
+    struct LinkServer {
+        kind: ClientKind,
+        install_id: String,
+        new_access: String,
+        new_user: Option<String>,
+        id_from: IdFrom,
+        check_answer: Option<Answer>,
+        new_me_answer: Option<Answer>,
+    }
+
+    impl LinkServer {
+        fn new(core: &Core, new_user: Option<String>, id_from: IdFrom) -> Self {
+            LinkServer {
+                kind: ClientKind::Desktop,
+                install_id: core.install_state().unwrap().install_id,
+                new_access: random_id(),
+                new_user,
+                id_from,
+                check_answer: None,
+                new_me_answer: None,
+            }
+        }
+
+        fn http(self) -> FakeHttp {
+            let device: Mutex<Option<String>> = Mutex::new(None);
+            let server_public = generate_keypair().public_key;
+            FakeHttp::answering(move |req| {
+                let path = path_of(req);
+                if path == self.kind.link_init_route() {
+                    let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+                    *device.lock().unwrap() = body["device"]["transport_public_key"]
+                        .as_str()
+                        .map(String::from);
+                    return Ok(plain(200, &json!({ "token": random_id() }).to_string()));
+                }
+                let wire = Wire {
+                    kind: self.kind,
+                    server_private: String::new(),
+                    device_public: device.lock().unwrap().clone().unwrap(),
+                    install_id: self.install_id.clone(),
+                };
+                let reported = |from: IdFrom| match (&self.new_user, self.id_from == from) {
+                    (Some(user), true) => Some(user.clone()),
+                    _ => None,
+                };
+                if path == self.kind.link_check_route() {
+                    if let Some(answer) = &self.check_answer {
+                        return answer.clone();
+                    }
+                    let mut result = json!({
+                        "connected": true,
+                        "access_token": self.new_access,
+                        "email": "other@example.com",
+                        "language": "he",
+                        "transport_server_public_key": server_public,
+                    });
+                    if let Some(user) = reported(IdFrom::LinkResult) {
+                        result["user_id"] = json!(user);
+                    }
+                    return Ok(wire.sealed(req, 200, &result));
+                }
+                let new_bearer = format!("Bearer {}", self.new_access);
+                if path == ME_ROUTE && req.header("Authorization") == Some(new_bearer.as_str()) {
+                    if let Some(answer) = &self.new_me_answer {
+                        return answer.clone();
+                    }
+                    let me = match reported(IdFrom::Me) {
+                        Some(user) => json!({ "id": user }),
+                        None => json!({}),
+                    };
+                    return Ok(wire.sealed(req, 200, &me));
+                }
+                panic!("unexpected {}", line(req));
+            })
+        }
+    }
+
+    fn mismatch_answer() -> Answer {
+        Ok(plain(409, r#"{"detail":"link_account_mismatch"}"#))
+    }
+
+    fn init_body(http: &FakeHttp) -> Value {
+        let init = http
+            .sent()
+            .into_iter()
+            .find(|req| path_of(req) == ClientKind::Desktop.link_init_route())
+            .unwrap();
+        serde_json::from_slice(init.body.as_ref().unwrap()).unwrap()
+    }
+
+    fn link_fields(core: &Core) -> Vec<Option<String>> {
+        with_vault(core, |v| {
+            vec![
+                v.server_url().map(String::from),
+                v.access_token().map(String::from),
+                v.linked_email().map(String::from),
+                v.linked_user_id().map(String::from),
+                v.transport_private_key().map(String::from),
+                v.transport_public_key().map(String::from),
+                v.transport_server_public_key().map(String::from),
+            ]
+        })
+    }
+
+    fn with_two_codes(account: &Linked) {
+        add_local(&account.core, "Local");
+        account
+            .core
+            .edit(|v| {
+                v.add_credential(credential("Synced", Some(random_id()), false));
+                Ok(((), true))
+            })
+            .unwrap();
+    }
+
+    fn assert_old_link_kept(core: &Core, before: &[Option<String>]) {
+        assert_eq!(link_fields(core), before);
+        assert_eq!(core.pending_link().unwrap(), None);
+        assert_eq!(labels(core), ["Local", "Synced"]);
+    }
+
+    fn expected_requests(id_from: IdFrom) -> Vec<String> {
+        let mut lines = vec![
+            "POST /api/auth/desktop/init".to_string(),
+            "POST /api/auth/desktop/check".to_string(),
+        ];
+        if id_from == IdFrom::Me {
+            lines.push(format!("GET {ME_ROUTE}"));
+        }
+        lines
+    }
+
+    #[test]
+    fn a_relink_to_the_same_account_keeps_the_link_and_its_codes() {
+        for id_from in ID_SOURCES {
+            let account = linked(ClientKind::Desktop);
+            with_two_codes(&account);
+            account.core.lock_state().unwrap().needs_reauth = true;
+            let server = LinkServer::new(&account.core, Some(account.user_id.clone()), id_from);
+            let new_access = server.new_access.clone();
+            let http = server.http();
+
+            account.core.link_start(&http, Some(SERVER.into())).unwrap();
+            assert!(account.core.link_poll(&http).unwrap().connected);
+            let status = account.core.link_finalize(&http).unwrap();
+
+            assert!(status.linked && !status.needs_reauth, "{id_from:?}");
+            assert_eq!(access_token(&account.core), new_access);
+            assert_eq!(
+                with_vault(&account.core, |v| v
+                    .transport_public_key()
+                    .map(String::from)),
+                init_body(&http)["device"]["transport_public_key"]
+                    .as_str()
+                    .map(String::from)
+            );
+            assert_eq!(
+                with_vault(&account.core, |v| v.linked_user_id().map(String::from)),
+                Some(account.user_id.clone())
+            );
+            assert_eq!(labels(&account.core), ["Local", "Synced"]);
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                expected_requests(id_from)
+            );
+        }
+    }
+
+    #[test]
+    fn a_relink_to_another_account_is_refused_and_keeps_the_old_link() {
+        for id_from in ID_SOURCES {
+            for restart in [false, true] {
+                let account = linked(ClientKind::Desktop);
+                with_two_codes(&account);
+                account.core.lock_state().unwrap().needs_reauth = true;
+                let before = link_fields(&account.core);
+                let http = LinkServer::new(&account.core, Some(random_id()), id_from).http();
+
+                account.core.link_start(&http, Some(SERVER.into())).unwrap();
+                let reopened_core;
+                let core = if restart {
+                    reopened_core = reopened(&account);
+                    &reopened_core
+                } else {
+                    &*account.core
+                };
+                assert!(core.link_poll(&http).unwrap().connected);
+
+                assert_eq!(
+                    code(core.link_finalize(&http)),
+                    LINK_ACCOUNT_MISMATCH_ERR,
+                    "{id_from:?} restart {restart}"
+                );
+
+                assert_old_link_kept(core, &before);
+                assert_eq!(needs_reauth(core), !restart);
+                assert_old_link_kept(&reopened(&account), &before);
+                assert_eq!(code(core.link_finalize(&http)), "no_pending_link");
+                assert_eq!(
+                    http.sent().iter().map(line).collect::<Vec<_>>(),
+                    expected_requests(id_from)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_mismatch_answer_is_refused_the_same_way() {
+        for (on_check, id_from) in [
+            (true, IdFrom::LinkResult),
+            (true, IdFrom::Me),
+            (false, IdFrom::Me),
+        ] {
+            let account = linked(ClientKind::Desktop);
+            with_two_codes(&account);
+            let before = link_fields(&account.core);
+            let mut server = LinkServer::new(&account.core, Some(account.user_id.clone()), id_from);
+            if on_check {
+                server.check_answer = Some(mismatch_answer());
+            } else {
+                server.new_me_answer = Some(mismatch_answer());
+            }
+            let http = server.http();
+            account.core.link_start(&http, Some(SERVER.into())).unwrap();
+
+            let refused = if on_check {
+                account.core.link_poll(&http).map(|_| ())
+            } else {
+                assert!(account.core.link_poll(&http).unwrap().connected);
+                account.core.link_finalize(&http).map(|_| ())
+            };
+
+            assert_eq!(
+                code(refused),
+                LINK_ACCOUNT_MISMATCH_ERR,
+                "{on_check} {id_from:?}"
+            );
+            assert_old_link_kept(&account.core, &before);
+            assert_old_link_kept(&reopened(&account), &before);
+            assert_eq!(code(account.core.link_finalize(&http)), "no_pending_link");
+        }
+    }
+
+    #[test]
+    fn a_relink_sends_the_expected_account_and_a_first_link_does_not() {
+        let account = linked(ClientKind::Desktop);
+        let relink = LinkServer::new(&account.core, None, IdFrom::Me).http();
+        account
+            .core
+            .link_start(&relink, Some(SERVER.into()))
+            .unwrap();
+        assert_eq!(
+            init_body(&relink)["expected_user_id"],
+            json!(account.user_id)
+        );
+        assert_eq!(
+            with_vault(&account.core, |v| v
+                .pending_link()
+                .unwrap()
+                .expected_user_id
+                .clone()),
+            Some(account.user_id.clone())
+        );
+
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        let first = LinkServer::new(&core, None, IdFrom::Me).http();
+        core.link_start(&first, Some(SERVER.into())).unwrap();
+        assert!(init_body(&first).get("expected_user_id").is_none());
+        assert_eq!(
+            with_vault(&core, |v| v
+                .pending_link()
+                .unwrap()
+                .expected_user_id
+                .clone()),
+            None
+        );
+    }
+
+    fn relink_learning_from(
+        account: &Linked,
+        me: Value,
+    ) -> (Result<LinkStartDto, CoreError>, FakeHttp) {
+        let wire = account.wire.clone();
+        let old = format!("Bearer {}", account.token);
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == ME_ROUTE {
+                assert_eq!(req.header("Authorization"), Some(old.as_str()));
+                return Ok(wire.sealed(req, 200, &me));
+            }
+            assert_eq!(path, ClientKind::Desktop.link_init_route());
+            Ok(plain(200, &json!({ "token": random_id() }).to_string()))
+        });
+        (account.core.link_start(&http, Some(SERVER.into())), http)
+    }
+
+    #[test]
+    fn an_unknown_account_id_is_learned_by_me_before_the_browser() {
+        for stored in [None, Some("42".to_string())] {
+            let account = linked(ClientKind::Desktop);
+            account
+                .core
+                .edit(|v| {
+                    v.set_linked_user_id(stored.clone());
+                    Ok(((), true))
+                })
+                .unwrap();
+
+            let (started, http) = relink_learning_from(&account, json!({ "id": account.user_id }));
+
+            started.unwrap();
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                vec![
+                    format!("GET {ME_ROUTE}"),
+                    "POST /api/auth/desktop/init".to_string(),
+                ],
+                "{stored:?}"
+            );
+            assert_eq!(init_body(&http)["expected_user_id"], json!(account.user_id));
+            assert_eq!(
+                with_vault(&reopened(&account), |v| v
+                    .linked_user_id()
+                    .map(String::from)),
+                Some(account.user_id.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_relink_whose_account_id_stays_unknown_is_refused_before_the_browser() {
+        for (stored, me) in [
+            (None, json!({})),
+            (None, json!({ "id": "77" })),
+            (None, json!({ "id": 77 })),
+            (
+                Some("42".to_string()),
+                json!({ "email": "user@example.com" }),
+            ),
+        ] {
+            let account = linked(ClientKind::Desktop);
+            account
+                .core
+                .edit(|v| {
+                    v.set_linked_user_id(stored.clone());
+                    Ok(((), true))
+                })
+                .unwrap();
+            let before = link_fields(&account.core);
+
+            let (started, http) = relink_learning_from(&account, me.clone());
+
+            assert_eq!(code(started), LINK_ACCOUNT_UNKNOWN_ERR, "{me}");
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                vec![format!("GET {ME_ROUTE}")]
+            );
+            assert_eq!(account.core.pending_link().unwrap(), None);
+            assert_eq!(link_fields(&account.core), before);
+        }
+
+        let account = linked(ClientKind::Desktop);
+        account
+            .core
+            .edit(|v| {
+                v.set_linked_user_id(None);
+                Ok(((), true))
+            })
+            .unwrap();
+        let unlinked = FakeHttp::answering(|_| Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#)));
+        assert_eq!(
+            code(account.core.link_start(&unlinked, Some(SERVER.into()))),
+            LINK_ACCOUNT_UNKNOWN_ERR
+        );
+        assert_eq!(unlinked.sent().len(), 1);
+        assert_eq!(account.core.pending_link().unwrap(), None);
+    }
+
+    #[test]
+    fn a_relink_whose_account_read_failed_for_now_says_why_and_sends_no_init() {
+        for (answer, expected) in [
+            (Err(HttpError::Unreachable), NETWORK_ERR),
+            (Ok(plain(503, r#"{"detail":"maintenance"}"#)), "maintenance"),
+        ] {
+            let account = linked(ClientKind::Desktop);
+            forget_user_id(&account);
+            let http = FakeHttp::answering(move |_| answer.clone());
+
+            assert_eq!(
+                code(account.core.link_start(&http, Some(SERVER.into()))),
+                expected
+            );
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                vec![format!("GET {ME_ROUTE}")]
+            );
+            assert_eq!(account.core.pending_link().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_pending_link_that_ends_voids_the_operations_that_started_before() {
+        for ending in ["poll mismatch", "expired", "finalize mismatch"] {
+            let account = linked(ClientKind::Desktop);
+            let mut server = LinkServer::new(&account.core, Some(random_id()), IdFrom::Me);
+            match ending {
+                "poll mismatch" => server.check_answer = Some(mismatch_answer()),
+                "expired" => {
+                    server.check_answer =
+                        Some(Ok(plain(200, r#"{"connected":false,"expired":true}"#)))
+                }
+                _ => {}
+            }
+            let http = server.http();
+            account.core.link_start(&http, Some(SERVER.into())).unwrap();
+            if ending == "finalize mismatch" {
+                account.core.link_poll(&http).unwrap();
+            }
+            let other = unreachable();
+            let earlier =
+                Operation::new(&account.core, &other, &account.core.lock_state().unwrap());
+
+            let ended = if ending == "finalize mismatch" {
+                account.core.link_finalize(&http).map(|_| ())
+            } else {
+                account.core.link_poll(&http).map(|_| ())
+            };
+
+            assert!(ended.is_err());
+            assert_eq!(account.core.pending_link().unwrap(), None);
+            assert_eq!(code(earlier.ensure_current()), SKIPPED_ERR, "{ending}");
+        }
+    }
+
+    #[test]
+    fn a_first_link_learns_its_account_id_from_the_result_or_from_me() {
+        for id_from in ID_SOURCES {
+            let (_dir, core) = unlocked(ClientKind::Desktop);
+            let user = random_id();
+            let http = LinkServer::new(&core, Some(user.clone()), id_from).http();
+
+            core.link_start(&http, Some(SERVER.into())).unwrap();
+            assert!(core.link_poll(&http).unwrap().connected);
+            assert!(core.link_finalize(&http).unwrap().linked);
+
+            assert_eq!(
+                with_vault(&core, |v| v.linked_user_id().map(String::from)),
+                Some(user),
+                "{id_from:?}"
+            );
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                expected_requests(id_from)
+            );
+        }
+
+        for new_me_answer in [Ok(plain(500, "{}")), Err(HttpError::Unreachable)] {
+            let (_dir, core) = unlocked(ClientKind::Desktop);
+            let mut server = LinkServer::new(&core, None, IdFrom::Me);
+            server.new_me_answer = Some(new_me_answer);
+            let access = server.new_access.clone();
+            let http = server.http();
+
+            core.link_start(&http, Some(SERVER.into())).unwrap();
+            core.link_poll(&http).unwrap();
+            assert!(core.link_finalize(&http).unwrap().linked);
+
+            assert_eq!(access_token(&core), access);
+            assert_eq!(
+                with_vault(&core, |v| v.linked_user_id().map(String::from)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_relink_whose_new_account_id_is_not_answered_keeps_the_old_link() {
+        for (answer, expected) in [
+            (Err(HttpError::Unreachable), NETWORK_ERR),
+            (Ok(plain(503, "{}")), "request_failed"),
+            (Ok(plain(401, "{}")), "request_failed"),
+        ] {
+            let account = linked(ClientKind::Desktop);
+            with_two_codes(&account);
+            let before = link_fields(&account.core);
+            let mut server = LinkServer::new(&account.core, None, IdFrom::Me);
+            server.new_me_answer = Some(answer);
+            let http = server.http();
+            account.core.link_start(&http, Some(SERVER.into())).unwrap();
+            account.core.link_poll(&http).unwrap();
+
+            assert_eq!(code(account.core.link_finalize(&http)), expected);
+            assert!(account.core.pending_link().unwrap().is_some());
+            assert_eq!(link_fields(&account.core), before);
+            assert_eq!(labels(&account.core), ["Local", "Synced"]);
+        }
+
+        let account = linked(ClientKind::Desktop);
+        with_two_codes(&account);
+        let before = link_fields(&account.core);
+        start_link(&account.core, &random_id());
+        let access = random_id();
+        let mut pending = with_vault(&account.core, |v| v.pending_link().unwrap().clone());
+        pending.access_token = Some(access);
+        pending.transport_server_public_key = Some(generate_keypair().public_key);
+        seed_pending_link(&account.core, pending);
+
+        let device_public = with_vault(&account.core, |v| {
+            v.pending_link().unwrap().transport_public_key.clone()
+        });
+        let wire = Wire {
+            kind: ClientKind::Desktop,
+            server_private: String::new(),
+            device_public,
+            install_id: account.wire.install_id.clone(),
+        };
+        let silent = FakeHttp::answering(move |req| Ok(wire.sealed(req, 200, &json!({}))));
+        assert_eq!(
+            code(account.core.link_finalize(&silent)),
+            LINK_ACCOUNT_UNKNOWN_ERR
+        );
+        assert_old_link_kept(&account.core, &before);
+    }
+
+    fn me_with(account: &Linked, me: Value) -> FakeHttp {
+        let wire = account.wire.clone();
+        FakeHttp::answering(move |req| {
+            assert_eq!(path_of(req), ME_ROUTE);
+            Ok(wire.sealed(req, 200, &me))
+        })
+    }
+
+    fn forget_user_id(account: &Linked) {
+        account
+            .core
+            .edit(|v| {
+                v.set_linked_user_id(None);
+                Ok(((), true))
+            })
+            .unwrap();
+    }
+
+    fn stored_user_id(account: &Linked) -> Option<String> {
+        with_vault(&reopened(account), |v| v.linked_user_id().map(String::from))
+    }
+
+    #[test]
+    fn the_heartbeat_stores_the_account_id() {
+        let account = linked(ClientKind::Desktop);
+        forget_user_id(&account);
+
+        assert!(account
+            .core
+            .heartbeat_tick(&me_with(&account, json!({ "id": account.user_id }))));
+
+        assert_eq!(stored_user_id(&account), Some(account.user_id.clone()));
+    }
+
+    #[test]
+    fn account_info_stores_the_account_id() {
+        let account = linked(ClientKind::Desktop);
+        forget_user_id(&account);
+
+        account
+            .core
+            .account_info(&me_with(&account, json!({ "id": account.user_id })))
+            .unwrap();
+
+        assert_eq!(stored_user_id(&account), Some(account.user_id.clone()));
+    }
+
+    #[test]
+    fn an_all_digit_account_id_from_me_is_not_stored() {
+        let account = linked(ClientKind::Desktop);
+        forget_user_id(&account);
+
+        account
+            .core
+            .account_info(&me_with(&account, json!({ "id": "42" })))
+            .unwrap();
+
+        assert_eq!(stored_user_id(&account), None);
+    }
+
+    const SERVER_NAMES_THE_ORG: [bool; 2] = [true, false];
+
+    struct OrgServer {
+        signer: PolicySigner,
+        org_id: String,
+        own_id: String,
+        shared_id: String,
+        collection_id: String,
+        names_org: bool,
+    }
+
+    impl OrgServer {
+        fn new(names_org: bool) -> Self {
+            OrgServer {
+                signer: PolicySigner::trusted(),
+                org_id: random_id(),
+                own_id: random_id(),
+                shared_id: random_id(),
+                collection_id: random_id(),
+                names_org,
+            }
+        }
+
+        fn policy(&self, account: &Linked, org_id: &str) -> Value {
+            self.policy_for(&account.user_id, org_id, json!({}))
+        }
+
+        fn policy_for(&self, subject_user_id: &str, org_id: &str, policies: Value) -> Value {
+            self.signer.envelope(
+                ClientKind::Desktop,
+                org_id,
+                subject_user_id,
+                policies,
+                now_unix() as i64,
+            )
+        }
+
+        fn answer(&self, account: &Linked, org_access: &str, policy_org: Option<&str>) -> Value {
+            let mut shared = server_credential(&self.shared_id, "Shared");
+            shared["is_shared"] = json!(true);
+            shared["collection_ids"] = json!([self.collection_id]);
+            let mut body = pull_body(vec![server_credential(&self.own_id, "Own"), shared]);
+            body["collections"] = json!([{ "id": self.collection_id, "name": "Team" }]);
+            body["org_access"] = json!(org_access);
+            if self.names_org {
+                body["organization_id"] = json!(self.org_id);
+            }
+            if let Some(org_id) = policy_org {
+                body["policy"] = self.policy(account, org_id);
+            }
+            body
+        }
+
+        fn granting(&self, account: &Linked) -> Value {
+            self.answer(account, "active", Some(&self.org_id))
+        }
+
+        fn without_a_policy(&self, account: &Linked) -> Value {
+            self.answer(account, "active", None)
+        }
+
+        fn shared_local_id(&self, core: &Core) -> String {
+            with_vault(core, |v| {
+                v.list_credentials()
+                    .iter()
+                    .find(|c| c.server_id.as_deref() == Some(self.shared_id.as_str()))
+                    .map(|c| c.id.to_string())
+                    .unwrap()
+            })
+        }
+    }
+
+    fn sync_answering(
+        account: &Linked,
+        body: Value,
+        me: Value,
+        failed_save: bool,
+    ) -> Result<SyncReport, CoreError> {
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == wire.kind.sync_route() {
+                if failed_save {
+                    save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                }
+                return Ok(wire.sealed(req, 200, &body));
+            }
+            assert_eq!(path, ME_ROUTE);
+            Ok(wire.sealed(req, 200, &me))
+        });
+        account.core.sync_now(&http, true)
+    }
+
+    fn synced(account: &Linked, body: Value) {
+        assert_eq!(
+            sync_answering(account, body, json!({}), false)
+                .unwrap()
+                .errors,
+            Vec::<String>::new()
+        );
+    }
+
+    fn shared_visible(core: &Core) -> bool {
+        let data = core.list_data().unwrap();
+        let codes = core.codes_now().unwrap();
+        assert!(data.credentials.iter().any(|c| c.label == "Own"));
+        assert_eq!(codes.len(), data.credentials.len());
+        let listed = data.credentials.iter().any(|c| c.is_shared);
+        assert_eq!(listed, !data.collections.is_empty());
+        listed
+    }
+
+    fn org_linked(names_org: bool) -> (Linked, OrgServer) {
+        let account = linked(ClientKind::Desktop);
+        let server = OrgServer::new(names_org);
+        account
+            .core
+            .edit(|v| {
+                v.add_credential(credential("Own", Some(server.own_id.clone()), false));
+                Ok(((), true))
+            })
+            .unwrap();
+        (account, server)
+    }
+
+    #[test]
+    fn an_old_vault_hides_its_shared_codes_until_its_first_pull() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            let envelope = server.policy(&account, &server.org_id).to_string();
+            let (stored, _) = crate::policy::apply_response(
+                ClientKind::Desktop,
+                None,
+                Some(&envelope),
+                Some("active"),
+                Some(&account.user_id),
+                now_unix() as i64,
+            );
+            account
+                .core
+                .edit(|v| {
+                    v.add_credential(credential("Shared", Some(server.shared_id.clone()), true));
+                    v.data_mut().org_collections.push(OrgCollection {
+                        id: server.collection_id.clone(),
+                        name: "Team".into(),
+                    });
+                    v.set_client_policy(stored);
+                    Ok(((), true))
+                })
+                .unwrap();
+
+            assert!(!shared_visible(&account.core), "names org: {names_org}");
+            assert!(
+                !shared_visible(&reopened(&account)),
+                "names org: {names_org}"
+            );
+
+            synced(&account, server.granting(&account));
+
+            assert!(shared_visible(&account.core), "names org: {names_org}");
+        }
+    }
+
+    #[test]
+    fn a_stored_policy_alone_unlocks_shared_codes_only_when_the_server_names_the_org() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            synced(&account, server.granting(&account));
+            assert!(shared_visible(&account.core), "names org: {names_org}");
+
+            synced(&account, server.without_a_policy(&account));
+
+            assert!(with_vault(&account.core, |v| {
+                crate::policy::valid_payload(v.client_policy())
+                    .is_some_and(|p| p.org_id == server.org_id)
+            }));
+            assert_eq!(
+                shared_visible(&account.core),
+                names_org,
+                "names org: {names_org}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_of_another_organization_does_not_unlock_shared_codes_the_server_names() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            let other_org = random_id();
+
+            synced(
+                &account,
+                server.answer(&account, "active", Some(&other_org)),
+            );
+            assert_eq!(
+                shared_visible(&account.core),
+                !names_org,
+                "names org: {names_org}"
+            );
+
+            synced(&account, server.granting(&account));
+            assert!(shared_visible(&account.core), "names org: {names_org}");
+        }
+    }
+
+    #[test]
+    fn reveal_code_and_export_of_a_shared_code_follow_the_organization_access() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, mut server) = org_linked(names_org);
+            let reauth = || Reauth::Password(account.password.clone());
+            let own = with_vault(&account.core, |v| {
+                v.list_credentials()
+                    .iter()
+                    .find(|c| c.label == "Own")
+                    .map(|c| c.id.to_string())
+                    .unwrap()
+            });
+            let exported = || {
+                let export = account
+                    .core
+                    .vault_export(reauth(), "json".into(), None)
+                    .unwrap();
+                let text = String::from_utf8(export.content).unwrap();
+                (export.count, text.contains("Shared"), text.contains("Own"))
+            };
+            synced(&account, server.granting(&account));
+            let shared = server.shared_local_id(&account.core);
+
+            assert!(account
+                .core
+                .credential_reveal(shared.clone(), reauth())
+                .is_ok());
+            assert!(account.core.code_for(shared.clone(), now_unix()).is_ok());
+            assert_eq!(exported(), (2, true, true));
+
+            let granting_org = std::mem::replace(&mut server.org_id, random_id());
+            synced(&account, server.without_a_policy(&account));
+
+            assert_eq!(
+                code(account.core.credential_reveal(shared.clone(), reauth())),
+                "shared_code_unavailable"
+            );
+            assert_eq!(
+                code(account.core.code_for(shared.clone(), now_unix())),
+                "shared_code_unavailable"
+            );
+            assert_eq!(exported(), (1, false, true));
+            assert!(account
+                .core
+                .credential_reveal(own.clone(), reauth())
+                .is_ok());
+            assert!(account.core.code_for(own.clone(), now_unix()).is_ok());
+
+            server.org_id = granting_org;
+            synced(&account, server.granting(&account));
+            assert!(account
+                .core
+                .credential_reveal(shared.clone(), reauth())
+                .is_ok());
+            assert!(account.core.code_for(shared, now_unix()).is_ok());
+            assert_eq!(exported(), (2, true, true));
+        }
+    }
+
+    #[test]
+    fn the_organization_access_survives_a_restart() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, mut server) = org_linked(names_org);
+            synced(&account, server.granting(&account));
+            assert!(
+                shared_visible(&reopened(&account)),
+                "names org: {names_org}"
+            );
+
+            server.org_id = random_id();
+            synced(&account, server.without_a_policy(&account));
+            assert!(
+                !shared_visible(&reopened(&account)),
+                "names org: {names_org}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_organization_turn_off_whose_save_failed_is_held_until_a_save_succeeds() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            for org_access in ["active", "revoked"] {
+                let (account, mut server) = org_linked(names_org);
+                synced(&account, server.granting(&account));
+                assert!(shared_visible(&account.core));
+                server.org_id = random_id();
+                let turn_off = server.answer(&account, org_access, None);
+
+                assert_eq!(
+                    code(sync_answering(&account, turn_off, json!({}), true)),
+                    "io_error",
+                    "names org: {names_org}, {org_access}"
+                );
+
+                held_across_a_lock_until_a_save_succeeds(&account, |core| !shared_visible(core));
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_code_and_collection_removed_by_a_pull_whose_save_failed_are_held_until_a_save_succeeds(
+    ) {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            let other_shared = random_id();
+            let other_collection = random_id();
+            let with_other = |mut body: Value| {
+                let mut shared = server_credential(&other_shared, "Other shared");
+                shared["is_shared"] = json!(true);
+                shared["collection_ids"] = json!([other_collection]);
+                body["credentials"].as_array_mut().unwrap().push(shared);
+                body["collections"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({ "id": other_collection, "name": "Other team" }));
+                body
+            };
+            synced(&account, with_other(server.granting(&account)));
+            let mut removal = with_other(server.granting(&account));
+            removal["credentials"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|c| c["id"] != json!(server.shared_id));
+            removal["collections"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|c| c["id"] != json!(server.collection_id));
+
+            assert_eq!(
+                code(sync_answering(&account, removal, json!({}), true)),
+                "io_error",
+                "names org: {names_org}"
+            );
+
+            held_across_a_lock_until_a_save_succeeds(&account, |core| {
+                with_vault(core, |v| {
+                    let shared: Vec<Option<String>> = v
+                        .list_credentials()
+                        .iter()
+                        .filter(|c| c.is_shared)
+                        .map(|c| c.server_id.clone())
+                        .collect();
+                    let collections: Vec<String> =
+                        v.org_collections().iter().map(|c| c.id.clone()).collect();
+                    shared == [Some(other_shared.clone())]
+                        && collections == [other_collection.clone()]
+                }) && shared_visible(core)
+            });
+        }
+    }
+
+    #[test]
+    fn a_withheld_shared_code_is_not_removed_by_a_pull_whose_save_failed() {
+        let (account, server) = org_linked(true);
+        synced(&account, server.granting(&account));
+        let mut withheld = server.granting(&account);
+        withheld["credentials"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c["id"] != json!(server.shared_id));
+        withheld["withheld_ids"] = json!([server.shared_id]);
+
+        assert_eq!(
+            code(sync_answering(&account, withheld, json!({}), true)),
+            "io_error"
+        );
+
+        assert!(holds_shared_codes(&account.core));
+        assert!(account
+            .core
+            .lock_state()
+            .unwrap()
+            .pending_restrictions
+            .is_empty());
+        relock(&account.core, &account.password);
+        assert!(holds_shared_codes(&account.core));
+    }
+
+    #[test]
+    fn shared_codes_stay_hidden_unless_the_answer_says_the_access_is_active() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            for org_access in [Some("revoked"), None] {
+                let (account, server) = org_linked(names_org);
+                let mut answer = server.granting(&account);
+                match org_access {
+                    Some(org_access) => answer["org_access"] = json!(org_access),
+                    None => drop(answer.as_object_mut().unwrap().remove("org_access")),
+                }
+
+                synced(&account, answer);
+
+                assert!(holds_shared_codes(&account.core));
+                assert!(
+                    !shared_visible(&account.core),
+                    "names org: {names_org}, {org_access:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_accepted_before_the_account_id_was_known_is_checked_once_it_is() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            forget_user_id(&account);
+            let mut answer = server.granting(&account);
+            answer["policy"] = server.policy_for(&random_id(), &server.org_id, json!({}));
+
+            let report =
+                sync_answering(&account, answer, json!({ "id": account.user_id }), false).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new());
+            assert!(with_vault(&account.core, |v| {
+                v.client_policy().is_some_and(|p| p.fail_closed)
+            }));
+            assert!(!shared_visible(&account.core), "names org: {names_org}");
+        }
+    }
+
+    #[test]
+    fn an_export_while_the_codes_are_locked_leaves_out_the_shared_codes() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            let mut answer = server.granting(&account);
+            answer["policy"] = server.policy_for(
+                &account.user_id,
+                &server.org_id,
+                json!({ "require_server_check": true, "offline_grace_hours": 1 }),
+            );
+            synced(&account, answer);
+            let export = || {
+                let export = account
+                    .core
+                    .vault_export(
+                        Reauth::Password(account.password.clone()),
+                        "json".into(),
+                        None,
+                    )
+                    .unwrap();
+                let text = String::from_utf8(export.content).unwrap();
+                (export.count, text.contains("Shared"), text.contains("Own"))
+            };
+            assert_eq!(export(), (2, true, true));
+
+            account
+                .core
+                .edit(|v| {
+                    v.set_last_server_check(now_unix() as i64 - 2 * 3600);
+                    Ok(((), true))
+                })
+                .unwrap();
+
+            assert_eq!(export(), (1, false, true), "names org: {names_org}");
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum CreateFate {
+        Refused,
+        AnswerLost,
+    }
+
+    #[derive(Clone)]
+    struct CodeServer {
+        wire: Wire,
+        echoes: bool,
+        rows: Arc<Mutex<Vec<Value>>>,
+        fates: Arc<Mutex<Vec<CreateFate>>>,
+    }
+
+    impl CodeServer {
+        fn new(account: &Linked, echoes: bool) -> Self {
+            CodeServer {
+                wire: account.wire.clone(),
+                echoes,
+                rows: Arc::new(Mutex::new(Vec::new())),
+                fates: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn then(&self, fate: CreateFate) {
+            self.fates.lock().unwrap().push(fate);
+        }
+
+        fn rows(&self) -> Vec<Value> {
+            self.rows.lock().unwrap().clone()
+        }
+
+        fn answer(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            let path = path_of(req);
+            if path == self.wire.kind.sync_route() {
+                let rows = self
+                    .rows()
+                    .into_iter()
+                    .map(|mut row| {
+                        if !self.echoes {
+                            row.as_object_mut().unwrap().remove("client_reference");
+                        }
+                        row
+                    })
+                    .collect();
+                return Ok(self.wire.sealed(req, 200, &pull_body(rows)));
+            }
+            if path == ME_ROUTE {
+                return Ok(self.wire.sealed(req, 200, &json!({})));
+            }
+            if path == CREDENTIALS_ROUTE {
+                let fate = {
+                    let mut fates = self.fates.lock().unwrap();
+                    (!fates.is_empty()).then(|| fates.remove(0))
+                };
+                if fate == Some(CreateFate::Refused) {
+                    return Err(HttpError::Unreachable);
+                }
+                let body = self.wire.opened(req);
+                let mut rows = self.rows.lock().unwrap();
+                let replayed = rows
+                    .iter()
+                    .find(|row| self.echoes && row["client_reference"] == body["client_reference"])
+                    .map(|row| row["id"].clone());
+                let (status, id) = match replayed {
+                    Some(id) => (200, id),
+                    None => {
+                        let id = json!(random_id());
+                        rows.push(json!({
+                            "id": id,
+                            "label": body["label"],
+                            "secret_base32": body["secret_base32"],
+                            "algorithm": body["algorithm"],
+                            "digits": body["digits"],
+                            "period": body["period"],
+                            "folder_ids": body["folder_ids"],
+                            "logo": body["logo"],
+                            "updated_at": now_unix(),
+                            "revision": 1,
+                            "client_reference": body["client_reference"],
+                        }));
+                        (201, id)
+                    }
+                };
+                if fate == Some(CreateFate::AnswerLost) {
+                    return Err(HttpError::Unreachable);
+                }
+                return Ok(self.wire.sealed(req, status, &json!({ "id": id })));
+            }
+            if let Some(id) = path.strip_prefix(&format!("{CREDENTIALS_ROUTE}/")) {
+                if req.method == "DELETE" {
+                    self.rows.lock().unwrap().retain(|row| row["id"] != id);
+                    return Ok(self.wire.sealed(req, 200, &json!({})));
+                }
+            }
+            panic!("unexpected {}", line(req));
+        }
+
+        fn http(&self) -> FakeHttp {
+            let server = self.clone();
+            FakeHttp::answering(move |req| server.answer(req))
+        }
+
+        fn references_sent(&self, http: &FakeHttp) -> Vec<String> {
+            http.sent()
+                .iter()
+                .filter(|req| req.method == "POST" && path_of(req) == CREDENTIALS_ROUTE)
+                .map(|req| {
+                    self.wire.opened(req)["client_reference"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        }
+    }
+
+    const ECHOES: [bool; 2] = [false, true];
+
+    fn stored(core: &Core, id: &str) -> Option<Credential> {
+        with_vault(core, |v| {
+            v.data()
+                .credentials
+                .iter()
+                .find(|c| c.id.to_string() == id)
+                .cloned()
+        })
+    }
+
+    fn sent_lines(http: &FakeHttp) -> Vec<String> {
+        http.sent().iter().map(line).collect()
+    }
+
+    #[test]
+    fn a_create_reference_is_saved_before_its_request_and_reused_on_every_retry() {
+        for echoes in ECHOES {
+            let account = linked(ClientKind::Desktop);
+            let id = add_local(&account.core, "Local");
+            let server = CodeServer::new(&account, echoes);
+            server.then(CreateFate::Refused);
+            server.then(CreateFate::Refused);
+            let vault_path = account.dir.path().join("shesh.vault");
+            let password = account.password.clone();
+            let on_disk: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+            let (inner, seen) = (server.clone(), Arc::clone(&on_disk));
+            let http = FakeHttp::answering(move |req| {
+                if req.method == "POST" && path_of(req) == CREDENTIALS_ROUTE {
+                    let vault = Vault::unlock(&vault_path, &password).unwrap();
+                    let reference = vault
+                        .list_credentials()
+                        .first()
+                        .and_then(|c| c.client_reference())
+                        .map(String::from);
+                    seen.lock().unwrap().push(reference);
+                }
+                inner.answer(req)
+            });
+
+            account.core.sync_now(&http, false).unwrap();
+            account.core.sync_now(&http, true).unwrap();
+            let restarted = reopened(&account);
+            assert!(matches!(
+                stored(&restarted, &id).unwrap().create_state(),
+                CreateState::SentUnknown { .. }
+            ));
+            restarted.sync_now(&http, true).unwrap();
+
+            let sent = server.references_sent(&http);
+            assert_eq!(sent.len(), 3);
+            assert!(sent.iter().all(|reference| *reference == sent[0]));
+            assert_eq!(*on_disk.lock().unwrap(), vec![Some(sent[0].clone()); 3]);
+            let settled = stored(&restarted, &id).unwrap();
+            assert_eq!(settled.create_state(), CreateState::Confirmed);
+            assert_eq!(server.rows().len(), 1);
+            assert_eq!(
+                settled.server_id.as_deref(),
+                server.rows()[0]["id"].as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_whose_reference_could_not_be_saved_is_not_sent() {
+        let account = linked(ClientKind::Desktop);
+        let folder = account.core.folder_add("Work".into()).unwrap();
+        let id = account
+            .core
+            .credential_add(CredentialInput {
+                label: "Local".into(),
+                secret_base32: secret(),
+                folder_ids: Some(vec![folder]),
+                ..CredentialInput::default()
+            })
+            .unwrap();
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == FOLDERS_ROUTE {
+                save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                return Ok(wire.sealed(req, 201, &json!({ "id": random_id() })));
+            }
+            Ok(wire.sealed(req, 200, &pull_body(Vec::new())))
+        });
+
+        assert!(account.core.sync_now(&http, false).is_err());
+
+        assert_eq!(
+            sent_lines(&http),
+            vec![
+                "GET /api/v1/desktop/sync".to_string(),
+                format!("POST {FOLDERS_ROUTE}"),
+            ]
+        );
+        assert_eq!(
+            stored(&account.core, &id).unwrap().create_state(),
+            CreateState::NotSent
+        );
+    }
+
+    #[test]
+    fn a_lost_create_answer_is_adopted_from_an_echoing_pull_without_a_second_create() {
+        for echoes in ECHOES {
+            let account = linked(ClientKind::Desktop);
+            let id = add_local(&account.core, "Local");
+            let server = CodeServer::new(&account, echoes);
+            server.then(CreateFate::AnswerLost);
+            let first = server.http();
+            account.core.sync_now(&first, false).unwrap();
+            let reference = server.references_sent(&first)[0].clone();
+
+            let second = server.http();
+            let report = account.core.sync_now(&second, true).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new());
+            let local = stored(&account.core, &id).unwrap();
+            assert_eq!(local.create_state(), CreateState::Confirmed);
+            if echoes {
+                assert_eq!(server.references_sent(&second), Vec::<String>::new());
+                assert_eq!(server.rows().len(), 1);
+                assert_eq!(local.server_id.as_deref(), server.rows()[0]["id"].as_str());
+                assert_eq!(local.pending, PendingEdits::default());
+                assert_eq!(labels(&account.core), ["Local"]);
+            } else {
+                assert_eq!(server.references_sent(&second), vec![reference]);
+                assert_eq!(server.rows().len(), 2);
+                assert_eq!(labels(&account.core), ["Local", "Local"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_201_keeps_an_edit_made_after_the_send_and_a_200_keeps_every_group_pending() {
+        for replayed in [false, true] {
+            let account = linked(ClientKind::Desktop);
+            let id = add_local(&account.core, "Local");
+            let server_id = random_id();
+            let (wire, core, local, answered_id) = (
+                account.wire.clone(),
+                Arc::clone(&account.core),
+                id.clone(),
+                server_id.clone(),
+            );
+            let http = FakeHttp::answering(move |req| {
+                let path = path_of(req);
+                if path == ClientKind::Desktop.sync_route() {
+                    return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
+                }
+                if path == ME_ROUTE {
+                    return Ok(wire.sealed(req, 200, &json!({})));
+                }
+                if !replayed {
+                    core.credential_update(
+                        local.clone(),
+                        crate::dto::CredentialPatch {
+                            label: Some("Renamed".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                }
+                let status = if replayed { 200 } else { 201 };
+                Ok(wire.sealed(req, status, &json!({ "id": answered_id })))
+            });
+
+            account.core.sync_now(&http, false).unwrap();
+
+            let settled = stored(&account.core, &id).unwrap();
+            assert_eq!(settled.server_id.as_deref(), Some(server_id.as_str()));
+            assert_eq!(settled.create_state(), CreateState::Confirmed);
+            let every_group = PendingEdits {
+                identity: true,
+                folders: true,
+                totp: true,
+            };
+            let renamed_only = PendingEdits {
+                identity: true,
+                ..PendingEdits::default()
+            };
+            assert_eq!(
+                settled.pending,
+                if replayed { every_group } else { renamed_only }
+            );
+        }
+    }
+
+    #[test]
+    fn a_replayed_create_is_compared_by_the_next_full_pull() {
+        let account = linked(ClientKind::Desktop);
+        let id = add_local(&account.core, "Local");
+        let server_id = random_id();
+        let (wire, answered_id) = (account.wire.clone(), server_id.clone());
+        let replay = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            CREDENTIALS_ROUTE => Ok(wire.sealed(req, 200, &json!({ "id": answered_id }))),
+            ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ => Ok(wire.sealed(req, 200, &pull_body(Vec::new()))),
+        });
+        account.core.sync_now(&replay, false).unwrap();
+        let local = stored(&account.core, &id).unwrap();
+        let mut row = server_credential(&server_id, "Local");
+        row["secret_base32"] = json!(local.secret_base32);
+        let wire = account.wire.clone();
+        let pull = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ => Ok(wire.sealed(req, 200, &pull_body(vec![row.clone()]))),
+        });
+
+        account.core.sync_now(&pull, true).unwrap();
+
+        assert_eq!(
+            sent_lines(&pull),
+            vec![
+                "GET /api/v1/desktop/sync".to_string(),
+                format!("GET {ME_ROUTE}"),
+            ]
+        );
+        assert_eq!(
+            stored(&account.core, &id).unwrap().pending,
+            PendingEdits::default()
+        );
+    }
+
+    fn create_answered(status: u16, body: Value) -> (Linked, String, SyncReport, Vec<String>) {
+        let account = linked(ClientKind::Desktop);
+        let id = add_local(&account.core, "Local");
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            CREDENTIALS_ROUTE => Ok(wire.sealed(req, status, &body)),
+            ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ => Ok(wire.sealed(req, 200, &pull_body(Vec::new()))),
+        });
+        let report = account.core.sync_now(&http, false).unwrap();
+        let references = CodeServer::new(&account, false).references_sent(&http);
+        (account, id, report, references)
+    }
+
+    #[test]
+    fn a_create_in_the_server_trash_removes_the_local_code() {
+        let (account, id, _report, _) =
+            create_answered(409, json!({ "detail": crate::api::IN_TRASH_ERR }));
+
+        assert_eq!(stored(&account.core, &id), None);
+        assert_eq!(labels(&account.core), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_create_over_the_limit_returns_to_not_sent_and_keeps_its_reference() {
+        let (account, id, report, sent) = create_answered(403, json!({ "detail": LIMIT_ERR }));
+
+        assert_eq!(report.errors, vec![LIMIT_ERR.to_string()]);
+        let refused = stored(&account.core, &id).unwrap();
+        assert_eq!(refused.create_state(), CreateState::NotSent);
+        assert_eq!(refused.client_reference(), Some(sent[0].as_str()));
+
+        let server = CodeServer::new(&account, true);
+        let retry = server.http();
+        account.core.sync_now(&retry, true).unwrap();
+        assert_eq!(server.references_sent(&retry), sent);
+        assert_eq!(
+            stored(&account.core, &id).unwrap().create_state(),
+            CreateState::Confirmed
+        );
+    }
+
+    #[test]
+    fn a_create_answered_without_a_readable_id_stays_sent_unknown() {
+        for (status, body) in [
+            (201, json!({})),
+            (200, json!({ "id": "" })),
+            (201, json!(7)),
+        ] {
+            let (account, id, _report, sent) = create_answered(status, body);
+
+            assert_eq!(
+                stored(&account.core, &id).unwrap().create_state(),
+                CreateState::SentUnknown {
+                    client_reference: &sent[0]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_unsettled_create_stays_hidden_until_an_echoing_pull_lets_it_be_deleted() {
+        for echoes in ECHOES {
+            let account = linked(ClientKind::Desktop);
+            let id = add_local(&account.core, "Local");
+            let server = CodeServer::new(&account, echoes);
+            server.then(CreateFate::Refused);
+            let first = server.http();
+            account.core.sync_now(&first, false).unwrap();
+            let reference = server.references_sent(&first)[0].clone();
+
+            account.core.credential_delete(id.clone()).unwrap();
+
+            let reauth = || Reauth::Password(account.password.clone());
+            assert_eq!(labels(&account.core), Vec::<String>::new());
+            assert!(account.core.codes_now().unwrap().is_empty());
+            assert_eq!(
+                account
+                    .core
+                    .vault_export(reauth(), "json".into(), None)
+                    .unwrap()
+                    .count,
+                0
+            );
+            assert_eq!(
+                code(account.core.credential_reveal(id.clone(), reauth())),
+                "not_found"
+            );
+            assert!(account.core.code_for(id.clone(), now_unix()).is_err());
+            assert_eq!(account.core.link_status().unwrap().credentials_used, 0);
+
+            let absent = server.http();
+            account.core.sync_now(&absent, true).unwrap();
+            assert!(matches!(
+                stored(&account.core, &id),
+                Some(tombstone) if tombstone.deleted
+                    && tombstone.secret_base32.is_empty()
+                    && tombstone.client_reference() == Some(reference.as_str())
+            ));
+            assert_eq!(
+                sent_lines(&absent),
+                vec![
+                    "GET /api/v1/desktop/sync".to_string(),
+                    format!("GET {ME_ROUTE}"),
+                ]
+            );
+
+            let mut late_row = server_credential(&random_id(), "Local");
+            late_row["client_reference"] = json!(reference);
+            server.rows.lock().unwrap().push(late_row.clone());
+            let shown = server.http();
+            account.core.sync_now(&shown, true).unwrap();
+
+            if echoes {
+                assert!(sent_lines(&shown).contains(&format!(
+                    "DELETE {CREDENTIALS_ROUTE}/{}",
+                    late_row["id"].as_str().unwrap()
+                )));
+                assert_eq!(server.rows(), Vec::<Value>::new());
+                assert_eq!(stored(&account.core, &id), None);
+                assert_eq!(labels(&account.core), Vec::<String>::new());
+            } else {
+                assert!(!sent_lines(&shown).iter().any(|l| l.starts_with("DELETE")));
+                assert!(stored(&account.core, &id).unwrap().deleted);
+                assert_eq!(labels(&account.core), ["Local"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_create_moved_into_an_organization_follows_the_shared_code_rules() {
+        for change in ["none", "edit", "delete"] {
+            for granted in [true, false] {
+                let case = format!("{change}, granted: {granted}");
+                let (account, mut org) = org_linked(true);
+                let id = add_local(&account.core, "Local");
+                let reference: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                let (wire, seen, first) = (
+                    account.wire.clone(),
+                    Arc::clone(&reference),
+                    org.granting(&account),
+                );
+                let lost = FakeHttp::answering(move |req| match path_of(req).as_str() {
+                    CREDENTIALS_ROUTE => {
+                        *seen.lock().unwrap() = wire.opened(req)["client_reference"]
+                            .as_str()
+                            .map(String::from);
+                        Err(HttpError::Unreachable)
+                    }
+                    ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+                    _ => Ok(wire.sealed(req, 200, &first)),
+                });
+                account.core.sync_now(&lost, true).unwrap();
+                let reference = reference.lock().unwrap().clone().unwrap();
+                let secret = stored(&account.core, &id).unwrap().secret_base32;
+                match change {
+                    "edit" => account
+                        .core
+                        .credential_update(
+                            id.clone(),
+                            CredentialPatch {
+                                label: Some("Renamed".into()),
+                                ..CredentialPatch::default()
+                            },
+                        )
+                        .unwrap(),
+                    "delete" => account.core.credential_delete(id.clone()).unwrap(),
+                    _ => {}
+                }
+                if !granted {
+                    org.org_id = random_id();
+                }
+                let shared_id = random_id();
+                let mut moved = server_credential(&shared_id, "Local");
+                moved["secret_base32"] = json!(secret);
+                moved["is_shared"] = json!(true);
+                moved["collection_ids"] = json!([org.collection_id]);
+                moved["shared_by"] = json!("manager@example.com");
+                moved["client_reference"] = json!(reference);
+                let mut answer = if granted {
+                    org.granting(&account)
+                } else {
+                    org.without_a_policy(&account)
+                };
+                answer["credentials"].as_array_mut().unwrap().push(moved);
+                let wire = account.wire.clone();
+                let pull = FakeHttp::answering(move |req| match path_of(req).as_str() {
+                    ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+                    _ => Ok(wire.sealed(req, 200, &answer)),
+                });
+
+                account.core.sync_now(&pull, true).unwrap();
+
+                assert_eq!(
+                    sent_lines(&pull),
+                    vec![
+                        format!("GET {}", ClientKind::Desktop.sync_route()),
+                        format!("GET {ME_ROUTE}"),
+                    ],
+                    "{case}"
+                );
+                let local = with_vault(&account.core, |v| {
+                    v.data()
+                        .credentials
+                        .iter()
+                        .find(|c| c.server_id.as_deref() == Some(shared_id.as_str()))
+                        .cloned()
+                })
+                .unwrap();
+                assert!(local.is_shared && !local.deleted, "{case}");
+                assert_eq!(local.collection_ids, [org.collection_id.clone()], "{case}");
+                assert_eq!(
+                    local.shared_by.as_deref(),
+                    Some("manager@example.com"),
+                    "{case}"
+                );
+                assert_eq!(local.label, "Local", "{case}");
+                assert_eq!(local.pending, PendingEdits::default(), "{case}");
+                assert_eq!(
+                    account
+                        .core
+                        .code_for(local.id.to_string(), now_unix())
+                        .is_ok(),
+                    granted,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_link_drops_the_tombstones_of_unsettled_creates() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        let deleted = add_local(&core, "Deleted");
+        let kept = add_local(&core, "Kept");
+        core.edit(|v| {
+            for c in v.data_mut().credentials.iter_mut() {
+                c.mark_create_sent();
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+        core.credential_delete(deleted.clone()).unwrap();
+        assert!(stored(&core, &deleted).is_some());
+
+        link_again(&core);
+
+        assert_eq!(stored(&core, &deleted), None);
+        assert!(matches!(
+            stored(&core, &kept).unwrap().create_state(),
+            CreateState::SentUnknown { .. }
+        ));
     }
 }

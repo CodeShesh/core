@@ -1345,6 +1345,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         }
     }
 

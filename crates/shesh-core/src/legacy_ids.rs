@@ -82,7 +82,7 @@ pub fn stored_policy_payload<'de, D: Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 
-fn is_integer_id(id: &str) -> bool {
+pub(crate) fn is_integer_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 

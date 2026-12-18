@@ -237,6 +237,14 @@ pub struct LinkPollDto {
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingLinkDto {
+    pub server_url: String,
+    pub connect_url: String,
+    pub started_at: i64,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LinkStatusDto {
     pub linked: bool,
     pub email: Option<String>,

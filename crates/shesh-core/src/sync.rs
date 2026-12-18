@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::client::ClientKind;
 use crate::vault::{
-    normalized_secret, server_name_key, Credential, Folder, OrgCollection, PendingEdits, VaultData,
+    normalized_secret, server_name_key, CreateState, Credential, Folder, OrgCollection,
+    PendingEdits, VaultData,
 };
 
 fn default_algorithm() -> String {
@@ -44,6 +45,8 @@ pub struct ServerCredential {
     pub collection_ids: Vec<String>,
     #[serde(default)]
     pub revision: i64,
+    #[serde(default)]
+    pub client_reference: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,6 +77,8 @@ pub struct SyncPullResponse {
     pub policy: Option<serde_json::Value>,
     #[serde(default)]
     pub org_access: Option<String>,
+    #[serde(default)]
+    pub organization_id: Option<String>,
     #[serde(default)]
     pub withheld_ids: Vec<String>,
     #[serde(default)]
@@ -248,66 +253,36 @@ pub fn merge_pull(
             .filter_map(|sid| folder_map.get(sid.as_str()).copied())
             .collect();
 
-        match data
-            .credentials
-            .iter()
-            .position(|c| c.server_id.as_deref() == Some(sc.id.as_str()))
-        {
+        let by_reference = sc.client_reference.as_deref().and_then(|reference| {
+            data.credentials
+                .iter()
+                .position(|c| c.server_id.is_none() && c.client_reference() == Some(reference))
+        });
+        if let Some(idx) = by_reference {
+            settle_create(
+                &mut data.credentials[idx],
+                &sc.id,
+                ServerHolds::Copy(sc, &mapped_folders),
+            );
+        }
+
+        match by_reference.or_else(|| {
+            data.credentials
+                .iter()
+                .position(|c| c.server_id.as_deref() == Some(sc.id.as_str()))
+        }) {
+            Some(idx) if data.credentials[idx].deleted && sc.is_shared => {
+                data.credentials[idx] = server_copy(sc, mapped_folders, now);
+                stats.pulled += 1;
+            }
+            Some(idx) if data.credentials[idx].deleted => {}
             Some(idx) => {
-                let local = &mut data.credentials[idx];
-                if local.deleted {
-                    continue;
-                }
-                let server_changed = (sc.is_shared && !local.is_shared)
-                    || local.server_revision.unwrap_or(0) != sc.revision;
-                local.is_shared = sc.is_shared;
-                local.shared_by = sc.shared_by.clone();
-                local.collection_ids = sc.collection_ids.clone();
-                if local.is_shared {
-                    local.pending.identity = false;
-                    local.pending.totp = false;
-                }
-                clear_pending_the_server_already_has(local, sc, &mapped_folders);
-                if server_changed {
-                    if !local.pending.identity {
-                        local.label = sc.label.clone();
-                        local.account = sc.account.clone();
-                        local.logo = sc.logo.clone();
-                    }
-                    if !local.pending.folders {
-                        local.folder_ids = mapped_folders;
-                    }
-                    if !local.pending.totp {
-                        local.secret_base32 = sc.secret_base32.clone();
-                        local.algorithm = sc.algorithm.clone();
-                        local.digits = sc.digits;
-                        local.period = sc.period;
-                    }
+                if merge_known_credential(&mut data.credentials[idx], sc, mapped_folders) {
                     stats.pulled += 1;
                 }
-                local.server_revision = Some(sc.revision);
             }
             None => {
-                data.credentials.push(Credential {
-                    id: Uuid::new_v4(),
-                    label: sc.label.clone(),
-                    account: sc.account.clone(),
-                    secret_base32: sc.secret_base32.clone(),
-                    algorithm: sc.algorithm.clone(),
-                    digits: sc.digits,
-                    period: sc.period,
-                    folder_ids: mapped_folders,
-                    logo: sc.logo.clone(),
-                    server_id: Some(sc.id.clone()),
-                    created_at: now,
-                    updated_at: 0,
-                    deleted: false,
-                    is_shared: sc.is_shared,
-                    shared_by: sc.shared_by.clone(),
-                    collection_ids: sc.collection_ids.clone(),
-                    server_revision: Some(sc.revision),
-                    pending: PendingEdits::default(),
-                });
+                data.credentials.push(server_copy(sc, mapped_folders, now));
                 stats.pulled += 1;
             }
         }
@@ -343,6 +318,65 @@ pub fn merge_pull(
     stats.normalized = normalize_site_labels(data);
 
     stats
+}
+
+fn merge_known_credential(
+    local: &mut Credential,
+    sc: &ServerCredential,
+    mapped_folders: Vec<Uuid>,
+) -> bool {
+    let server_changed =
+        (sc.is_shared && !local.is_shared) || local.server_revision.unwrap_or(0) != sc.revision;
+    local.is_shared = sc.is_shared;
+    local.shared_by = sc.shared_by.clone();
+    local.collection_ids = sc.collection_ids.clone();
+    if local.is_shared {
+        local.pending.identity = false;
+        local.pending.totp = false;
+    }
+    clear_pending_the_server_already_has(local, sc, &mapped_folders);
+    if server_changed {
+        if !local.pending.identity {
+            local.label = sc.label.clone();
+            local.account = sc.account.clone();
+            local.logo = sc.logo.clone();
+        }
+        if !local.pending.folders {
+            local.folder_ids = mapped_folders;
+        }
+        if !local.pending.totp {
+            local.secret_base32 = sc.secret_base32.clone();
+            local.algorithm = sc.algorithm.clone();
+            local.digits = sc.digits;
+            local.period = sc.period;
+        }
+    }
+    local.server_revision = Some(sc.revision);
+    server_changed
+}
+
+fn server_copy(sc: &ServerCredential, mapped_folders: Vec<Uuid>, now: i64) -> Credential {
+    Credential {
+        id: Uuid::new_v4(),
+        label: sc.label.clone(),
+        account: sc.account.clone(),
+        secret_base32: sc.secret_base32.clone(),
+        algorithm: sc.algorithm.clone(),
+        digits: sc.digits,
+        period: sc.period,
+        folder_ids: mapped_folders,
+        logo: sc.logo.clone(),
+        server_id: Some(sc.id.clone()),
+        created_at: now,
+        updated_at: 0,
+        deleted: false,
+        is_shared: sc.is_shared,
+        shared_by: sc.shared_by.clone(),
+        collection_ids: sc.collection_ids.clone(),
+        server_revision: Some(sc.revision),
+        pending: PendingEdits::default(),
+        create_attempt: None,
+    }
 }
 
 fn give_up_renames_onto_taken_names(data: &mut VaultData, server_folders: &[ServerFolder]) {
@@ -478,12 +512,13 @@ pub fn plan_credential_push(data: &VaultData, withheld: &HashSet<String>) -> Vec
     let mut out = Vec::new();
     for c in &data.credentials {
         if c.deleted {
-            match &c.server_id {
-                Some(sid) => out.push(CredentialPush::Delete {
+            match (&c.server_id, c.create_state()) {
+                (Some(sid), _) => out.push(CredentialPush::Delete {
                     local_id: c.id,
                     server_id: sid.clone(),
                 }),
-                None => out.push(CredentialPush::PurgeTombstone(c.id)),
+                (None, CreateState::SentUnknown { .. }) => {}
+                (None, _) => out.push(CredentialPush::PurgeTombstone(c.id)),
             }
         } else if let Some(sid) = &c.server_id {
             if c.pending.any() && !withheld.contains(sid) {
@@ -543,6 +578,49 @@ pub fn plan_credential_update(
         put_groups,
         rotate,
     }
+}
+
+pub enum ServerHolds<'a> {
+    Copy(&'a ServerCredential, &'a [Uuid]),
+    Sent {
+        snapshot: &'a Credential,
+        folders_sent: bool,
+    },
+    Unknown,
+}
+
+pub fn settle_create(c: &mut Credential, server_id: &str, holds: ServerHolds<'_>) {
+    c.server_id = Some(server_id.to_string());
+    c.create_attempt = None;
+    c.pending = PendingEdits {
+        identity: true,
+        folders: true,
+        totp: true,
+    };
+    match holds {
+        ServerHolds::Copy(sc, server_folders) => {
+            clear_pending_the_server_already_has(c, sc, server_folders);
+            c.server_revision = Some(sc.revision);
+        }
+        ServerHolds::Sent {
+            snapshot,
+            folders_sent,
+        } => {
+            let sent_groups = PendingEdits {
+                identity: true,
+                folders: folders_sent,
+                totp: true,
+            };
+            clear_sent_groups(c, snapshot, &sent_groups);
+            c.server_revision = Some(0);
+        }
+        ServerHolds::Unknown => c.server_revision = Some(0),
+    }
+}
+
+pub fn forget_unsettled_deletions(data: &mut VaultData) {
+    data.credentials
+        .retain(|c| !(c.deleted && c.server_id.is_none()));
 }
 
 pub fn clear_sent_groups(c: &mut Credential, sent: &Credential, groups: &PendingEdits) {
@@ -786,7 +864,8 @@ pub fn wipe_account_data(data: &mut VaultData, now: i64) -> UnlinkWipe {
     data.folders.retain(|f| f.server_id.is_none() && !f.deleted);
 
     let before = data.credentials.len();
-    data.credentials.retain(|c| c.server_id.is_none());
+    data.credentials
+        .retain(|c| c.server_id.is_none() && !c.deleted);
     stats.credentials_removed = before - data.credentials.len();
     stats.credentials_kept = data.credentials.len();
 
@@ -814,6 +893,10 @@ pub fn wipe_account_data(data: &mut VaultData, now: i64) -> UnlinkWipe {
     data.meta.transport_private_key = None;
     data.meta.transport_public_key = None;
     data.meta.transport_server_public_key = None;
+    data.meta.pending_link = None;
+    data.meta.org_access = None;
+    data.meta.organization_id = None;
+    data.meta.policy_in_last_answer = false;
     data.meta.last_modified = now;
 
     stats
@@ -848,17 +931,84 @@ pub fn wipe_org_material(data: &mut VaultData, now: i64, kept_ids: &[String]) ->
     stats
 }
 
-pub fn wipe_revoked_org_material(data: &mut VaultData, resp: &SyncPullResponse, now: i64) -> usize {
-    if !org_access_is_revoked(resp.org_access.as_deref()) {
-        return 0;
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrgWithdrawal {
+    pub credentials: Vec<String>,
+    pub collections: Vec<String>,
+}
+
+impl OrgWithdrawal {
+    pub fn between(before: &VaultData, after: &VaultData) -> Option<OrgWithdrawal> {
+        let kept_credentials: HashSet<&str> = after
+            .credentials
+            .iter()
+            .filter_map(|c| c.server_id.as_deref())
+            .collect();
+        let kept_collections: HashSet<&str> = after
+            .org_collections
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        let withdrawal = OrgWithdrawal {
+            credentials: before
+                .credentials
+                .iter()
+                .filter(|c| c.is_shared)
+                .filter_map(|c| c.server_id.clone())
+                .filter(|sid| !kept_credentials.contains(sid.as_str()))
+                .collect(),
+            collections: before
+                .org_collections
+                .iter()
+                .map(|c| c.id.clone())
+                .filter(|id| !kept_collections.contains(id.as_str()))
+                .collect(),
+        };
+        (!withdrawal.credentials.is_empty() || !withdrawal.collections.is_empty())
+            .then_some(withdrawal)
     }
-    let granted: Vec<String> = resp
-        .credentials
-        .iter()
-        .map(|c| c.id.clone())
-        .chain(resp.withheld_ids.iter().cloned())
-        .collect();
-    wipe_org_material(data, now, &granted).credentials_removed
+}
+
+pub fn wipe_withdrawn_org_material(
+    data: &mut VaultData,
+    now: i64,
+    withdrawal: &OrgWithdrawal,
+) -> OrgWipe {
+    let mut stats = OrgWipe::default();
+
+    let before = data.credentials.len();
+    data.credentials.retain(|c| {
+        !c.is_shared
+            || !matches!(c.server_id.as_deref(), Some(sid) if withdrawal.credentials.iter().any(|w| w == sid))
+    });
+    stats.credentials_removed = before - data.credentials.len();
+
+    let before = data.org_collections.len();
+    data.org_collections
+        .retain(|c| !withdrawal.collections.contains(&c.id));
+    stats.collections_removed = before - data.org_collections.len();
+    for c in data.credentials.iter_mut() {
+        c.collection_ids
+            .retain(|id| !withdrawal.collections.contains(id));
+    }
+
+    if stats.credentials_removed > 0 || stats.collections_removed > 0 {
+        data.meta.last_modified = now;
+    }
+    stats
+}
+
+pub fn revoked_org_grant(resp: &SyncPullResponse) -> Option<Vec<String>> {
+    if !org_access_is_revoked(resp.org_access.as_deref()) {
+        return None;
+    }
+    Some(
+        resp.credentials
+            .iter()
+            .map(|c| c.id.clone())
+            .chain(resp.withheld_ids.iter().cloned())
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -991,6 +1141,10 @@ mod tests {
                 transport_public_key: None,
                 transport_server_public_key: None,
                 server_denied: false,
+                pending_link: None,
+                org_access: None,
+                organization_id: None,
+                policy_in_last_answer: false,
             },
         }
     }
@@ -1015,6 +1169,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         }
     }
 
@@ -1050,6 +1205,7 @@ mod tests {
             shared_by: None,
             collection_ids: Vec::new(),
             revision: 0,
+            client_reference: None,
         }
     }
 
@@ -1667,6 +1823,27 @@ mod tests {
     }
 
     #[test]
+    fn wipe_drops_the_tombstone_of_an_unsettled_create_and_keeps_the_live_one() {
+        let mut data = empty_data();
+        let mut tombstone = local_cred("Gone", None, 100);
+        tombstone.mark_create_sent();
+        tombstone.deleted = true;
+        let mut live = local_cred("Kept", None, 100);
+        let reference = live.mark_create_sent().to_string();
+        data.credentials = vec![tombstone, live];
+
+        wipe_account_data(&mut data, 900);
+
+        assert_eq!(data.credentials.len(), 1);
+        assert_eq!(
+            data.credentials[0].create_state(),
+            CreateState::SentUnknown {
+                client_reference: &reference
+            }
+        );
+    }
+
+    #[test]
     fn plan_folder_push_classifies_create_and_update() {
         let mut data = empty_data();
         let f_create = local_folder("New", None, 100);
@@ -1794,6 +1971,7 @@ mod tests {
             collection_ids: Vec::new(),
             server_revision: None,
             pending: PendingEdits::default(),
+            create_attempt: None,
         });
         vault.remove_folder(fid).unwrap();
         assert_eq!(vault.list_credentials().len(), 1);
@@ -2716,6 +2894,31 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_code_the_server_now_shares_is_kept_as_shared_and_not_deleted() {
+        let mut data = empty_data();
+        let mut tombstone = synced("Personal", 1, 1);
+        tombstone.deleted = true;
+        tombstone.secret_base32.clear();
+        data.credentials.push(tombstone);
+        let resp = SyncPullResponse {
+            credentials: vec![ServerCredential {
+                is_shared: true,
+                collection_ids: vec!["team".to_string()],
+                ..server_row(1, "Personal", 2)
+            }],
+            ..Default::default()
+        };
+
+        merge_pull(&mut data, &resp, 500, 400);
+
+        let kept = &data.credentials[0];
+        assert!(kept.is_shared && !kept.deleted);
+        assert_eq!(kept.server_id.as_deref(), Some(sid(1).as_str()));
+        assert_eq!(kept.secret_base32, shared_secret());
+        assert!(plan_credential_push(&data, &HashSet::new()).is_empty());
+    }
+
+    #[test]
     fn a_withheld_code_survives_the_sweep_and_is_not_pushed() {
         let mut data = empty_data();
         let mut withheld_row = synced("Unreadable", 1, 1);
@@ -3078,7 +3281,8 @@ mod tests {
             ..Default::default()
         };
 
-        let removed = wipe_revoked_org_material(&mut data, &pull, 500);
+        let kept = revoked_org_grant(&pull).unwrap();
+        let removed = wipe_org_material(&mut data, 500, &kept).credentials_removed;
         merge_pull(&mut data, &pull, 500, 400);
 
         assert_eq!(removed, 1);
@@ -3100,21 +3304,23 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(wipe_revoked_org_material(&mut data, &pull, 500), 0);
+        let kept = revoked_org_grant(&pull).unwrap();
+        assert_eq!(
+            wipe_org_material(&mut data, 500, &kept).credentials_removed,
+            0
+        );
         assert_eq!(data.credentials.len(), 1);
     }
 
     #[test]
     fn an_answer_without_a_revocation_wipes_nothing() {
-        let mut data = empty_data();
-        let mut org = synced("Org code", 1, 1);
-        org.is_shared = true;
-        data.credentials.push(org);
+        let active = SyncPullResponse {
+            org_access: Some("active".to_string()),
+            ..Default::default()
+        };
 
-        let removed = wipe_revoked_org_material(&mut data, &SyncPullResponse::default(), 500);
-
-        assert_eq!(removed, 0);
-        assert_eq!(data.credentials.len(), 1);
+        assert_eq!(revoked_org_grant(&SyncPullResponse::default()), None);
+        assert_eq!(revoked_org_grant(&active), None);
     }
 
     fn linked_data(server: &str, key: Option<&str>) -> VaultData {
