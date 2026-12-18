@@ -10,6 +10,8 @@ use rand::RngCore;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::client::ClientKind;
+
 pub const TRANSPORT_HEADER: &str = "X-Shesh-Transport";
 pub const CONTENT_HEADER: &str = "X-Shesh-Content";
 pub const NONCE_HEADER: &str = "X-Shesh-Request-Nonce";
@@ -17,10 +19,6 @@ pub const SEALED_V1: &str = "sealed-v1";
 
 const TRANSPORT_VERSION: u64 = 1;
 const TRANSPORT_ALGORITHM: &str = "p256-hkdf-sha256-aes256gcm";
-const RESPONSE_INFO: &[u8] = b"shesh-desktop-response-v1";
-const RESPONSE_MAGIC: &[u8; 4] = b"SDR1";
-const REQUEST_INFO: &[u8] = b"shesh-desktop-request-v1";
-const REQUEST_MAGIC: &[u8; 4] = b"SDQ1";
 const PADDING_BLOCK: usize = 4096;
 const REQUEST_NONCE_BYTES: usize = 16;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -52,9 +50,16 @@ pub fn new_request_nonce() -> String {
     BASE64URL_NOPAD.encode(&raw)
 }
 
-pub fn request_aad(method: &str, path: &str, device_id: &str, nonce: &str) -> Vec<u8> {
+pub fn request_aad(
+    client: ClientKind,
+    method: &str,
+    path: &str,
+    device_id: &str,
+    nonce: &str,
+) -> Vec<u8> {
     format!(
-        "shesh-desktop-request-v1\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
+        client.request_label(),
         method.to_uppercase(),
         path,
         device_id,
@@ -64,6 +69,7 @@ pub fn request_aad(method: &str, path: &str, device_id: &str, nonce: &str) -> Ve
 }
 
 pub fn response_aad(
+    client: ClientKind,
     method: &str,
     path: &str,
     status: u16,
@@ -71,7 +77,8 @@ pub fn response_aad(
     nonce: &str,
 ) -> Vec<u8> {
     format!(
-        "shesh-desktop-response-v1\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        client.response_label(),
         method.to_uppercase(),
         path,
         status,
@@ -82,6 +89,7 @@ pub fn response_aad(
 }
 
 pub fn seal_request(
+    client: ClientKind,
     server_public_key: &str,
     media_type: &str,
     body: &[u8],
@@ -92,12 +100,13 @@ pub fn seal_request(
         media_type,
         body,
         aad,
-        REQUEST_INFO,
-        REQUEST_MAGIC,
+        client.request_label().as_bytes(),
+        client.request_magic(),
     )
 }
 
 pub fn open_response(
+    client: ClientKind,
     device_private_key: &str,
     envelope: &serde_json::Value,
     aad: &[u8],
@@ -106,8 +115,8 @@ pub fn open_response(
         device_private_key,
         envelope,
         aad,
-        RESPONSE_INFO,
-        RESPONSE_MAGIC,
+        client.response_label().as_bytes(),
+        client.response_magic(),
     )
 }
 
@@ -267,6 +276,7 @@ fn unframe(plaintext: &[u8], magic: &[u8; 4]) -> Result<(String, Vec<u8>), Trans
 
 #[cfg(test)]
 pub(crate) fn server_seal_response(
+    client: ClientKind,
     device_public_key: &str,
     media_type: &str,
     body: &[u8],
@@ -277,8 +287,24 @@ pub(crate) fn server_seal_response(
         media_type,
         body,
         aad,
-        RESPONSE_INFO,
-        RESPONSE_MAGIC,
+        client.response_label().as_bytes(),
+        client.response_magic(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn server_open_request(
+    client: ClientKind,
+    private_key: &str,
+    envelope: &serde_json::Value,
+    aad: &[u8],
+) -> Result<(String, Vec<u8>), TransportError> {
+    open(
+        private_key,
+        envelope,
+        aad,
+        client.request_label().as_bytes(),
+        client.request_magic(),
     )
 }
 
@@ -286,13 +312,7 @@ pub(crate) fn server_seal_response(
 mod tests {
     use super::*;
 
-    fn server_open_request(
-        private_key: &str,
-        envelope: &serde_json::Value,
-        aad: &[u8],
-    ) -> Result<(String, Vec<u8>), TransportError> {
-        open(private_key, envelope, aad, REQUEST_INFO, REQUEST_MAGIC)
-    }
+    const DESKTOP: ClientKind = ClientKind::Desktop;
 
     #[test]
     fn keypair_public_half_is_a_raw_uncompressed_point() {
@@ -320,34 +340,53 @@ mod tests {
             pair.public_key
         );
 
-        let aad = response_aad("GET", "/api/v1/desktop/sync", 200, "install-1", "n");
-        let envelope =
-            server_seal_response(&pair.public_key, "application/json", b"{\"ok\":true}", &aad)
-                .unwrap();
-        let (media, body) = open_response(&pair.private_key, &envelope, &aad).unwrap();
+        let aad = response_aad(
+            DESKTOP,
+            "GET",
+            "/api/v1/desktop/sync",
+            200,
+            "install-1",
+            &new_request_nonce(),
+        );
+        let envelope = server_seal_response(
+            DESKTOP,
+            &pair.public_key,
+            "application/json",
+            b"{\"ok\":true}",
+            &aad,
+        )
+        .unwrap();
+        let (media, body) = open_response(DESKTOP, &pair.private_key, &envelope, &aad).unwrap();
         assert_eq!(media, "application/json");
         assert_eq!(body, b"{\"ok\":true}");
     }
 
     #[test]
     fn aad_strings_are_pinned_to_the_server_contract() {
-        let nonce = "AAAAAAAAAAAAAAAAAAAAAA";
+        let nonce = &new_request_nonce();
         assert_eq!(
-            request_aad("post", "/api/totp/credentials", "install-1", nonce),
+            request_aad(DESKTOP, "post", "/api/totp/credentials", "install-1", nonce),
             format!("shesh-desktop-request-v1\nPOST\n/api/totp/credentials\ninstall-1\n{nonce}")
                 .into_bytes()
         );
         assert_eq!(
-            response_aad("get", "/api/v1/desktop/sync", 200, "install-1", nonce),
+            response_aad(
+                DESKTOP,
+                "get",
+                "/api/v1/desktop/sync",
+                200,
+                "install-1",
+                nonce
+            ),
             format!(
                 "shesh-desktop-response-v1\nGET\n/api/v1/desktop/sync\n200\ninstall-1\n{nonce}"
             )
             .into_bytes()
         );
-        assert_eq!(RESPONSE_MAGIC, b"SDR1");
-        assert_eq!(REQUEST_MAGIC, b"SDQ1");
-        assert_eq!(RESPONSE_INFO, b"shesh-desktop-response-v1");
-        assert_eq!(REQUEST_INFO, b"shesh-desktop-request-v1");
+        assert_eq!(DESKTOP.response_magic(), b"SDR1");
+        assert_eq!(DESKTOP.request_magic(), b"SDQ1");
+        assert_eq!(DESKTOP.response_label(), "shesh-desktop-response-v1");
+        assert_eq!(DESKTOP.request_label(), "shesh-desktop-request-v1");
     }
 
     fn assert_wire_header(envelope: &serde_json::Value) {
@@ -363,15 +402,23 @@ mod tests {
         let server = generate_keypair();
         let body = br#"{"label":"Bank","secret_base32":"JBSWY3DPEHPK3PXP"}"#;
         let nonce = new_request_nonce();
-        let aad = request_aad("POST", "/api/totp/credentials", "install-1", &nonce);
+        let aad = request_aad(
+            DESKTOP,
+            "POST",
+            "/api/totp/credentials",
+            "install-1",
+            &nonce,
+        );
 
-        let envelope = seal_request(&server.public_key, "application/json", body, &aad).unwrap();
+        let envelope =
+            seal_request(DESKTOP, &server.public_key, "application/json", body, &aad).unwrap();
         assert_wire_header(&envelope);
         let wire = serde_json::to_string(&envelope).unwrap();
         assert!(!wire.contains("JBSWY3DPEHPK3PXP"));
         assert!(!wire.contains("Bank"));
 
-        let (media, plain) = server_open_request(&server.private_key, &envelope, &aad).unwrap();
+        let (media, plain) =
+            server_open_request(DESKTOP, &server.private_key, &envelope, &aad).unwrap();
         assert_eq!(media, "application/json");
         assert_eq!(plain, body);
     }
@@ -381,12 +428,20 @@ mod tests {
         let device = generate_keypair();
         let body = br#"{"credentials":[{"secret_base32":"JBSWY3DPEHPK3PXP"}]}"#;
         let nonce = new_request_nonce();
-        let aad = response_aad("GET", "/api/v1/desktop/sync", 200, "install-1", &nonce);
+        let aad = response_aad(
+            DESKTOP,
+            "GET",
+            "/api/v1/desktop/sync",
+            200,
+            "install-1",
+            &nonce,
+        );
 
         let envelope =
-            server_seal_response(&device.public_key, "application/json", body, &aad).unwrap();
+            server_seal_response(DESKTOP, &device.public_key, "application/json", body, &aad)
+                .unwrap();
         assert_wire_header(&envelope);
-        let (media, plain) = open_response(&device.private_key, &envelope, &aad).unwrap();
+        let (media, plain) = open_response(DESKTOP, &device.private_key, &envelope, &aad).unwrap();
         assert_eq!(media, "application/json");
         assert_eq!(plain, body);
     }
@@ -395,9 +450,17 @@ mod tests {
     fn a_tampered_ciphertext_is_refused() {
         let device = generate_keypair();
         let nonce = new_request_nonce();
-        let aad = response_aad("GET", "/api/v1/desktop/sync", 200, "install-1", &nonce);
+        let aad = response_aad(
+            DESKTOP,
+            "GET",
+            "/api/v1/desktop/sync",
+            200,
+            "install-1",
+            &nonce,
+        );
         let mut envelope =
-            server_seal_response(&device.public_key, "application/json", b"{}", &aad).unwrap();
+            server_seal_response(DESKTOP, &device.public_key, "application/json", b"{}", &aad)
+                .unwrap();
 
         let mut raw = BASE64URL_NOPAD
             .decode(envelope["ciphertext"].as_str().unwrap().as_bytes())
@@ -406,7 +469,7 @@ mod tests {
         envelope["ciphertext"] = serde_json::json!(BASE64URL_NOPAD.encode(&raw));
 
         assert_eq!(
-            open_response(&device.private_key, &envelope, &aad),
+            open_response(DESKTOP, &device.private_key, &envelope, &aad),
             Err(TransportError::Crypto)
         );
     }
@@ -415,16 +478,46 @@ mod tests {
     fn a_response_for_another_exchange_is_refused() {
         let device = generate_keypair();
         let nonce = new_request_nonce();
-        let aad = response_aad("GET", "/api/v1/desktop/sync", 200, "install-1", &nonce);
+        let aad = response_aad(
+            DESKTOP,
+            "GET",
+            "/api/v1/desktop/sync",
+            200,
+            "install-1",
+            &nonce,
+        );
         let envelope =
-            server_seal_response(&device.public_key, "application/json", b"{}", &aad).unwrap();
+            server_seal_response(DESKTOP, &device.public_key, "application/json", b"{}", &aad)
+                .unwrap();
 
         for wrong in [
-            response_aad("POST", "/api/v1/desktop/sync", 200, "install-1", &nonce),
-            response_aad("GET", "/api/users/me", 200, "install-1", &nonce),
-            response_aad("GET", "/api/v1/desktop/sync", 401, "install-1", &nonce),
-            response_aad("GET", "/api/v1/desktop/sync", 200, "install-2", &nonce),
             response_aad(
+                DESKTOP,
+                "POST",
+                "/api/v1/desktop/sync",
+                200,
+                "install-1",
+                &nonce,
+            ),
+            response_aad(DESKTOP, "GET", "/api/users/me", 200, "install-1", &nonce),
+            response_aad(
+                DESKTOP,
+                "GET",
+                "/api/v1/desktop/sync",
+                401,
+                "install-1",
+                &nonce,
+            ),
+            response_aad(
+                DESKTOP,
+                "GET",
+                "/api/v1/desktop/sync",
+                200,
+                "install-2",
+                &nonce,
+            ),
+            response_aad(
+                DESKTOP,
                 "GET",
                 "/api/v1/desktop/sync",
                 200,
@@ -433,7 +526,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                open_response(&device.private_key, &envelope, &wrong),
+                open_response(DESKTOP, &device.private_key, &envelope, &wrong),
                 Err(TransportError::Crypto)
             );
         }
@@ -443,10 +536,17 @@ mod tests {
     fn a_request_opened_under_the_wrong_direction_is_refused() {
         let pair = generate_keypair();
         let nonce = new_request_nonce();
-        let aad = request_aad("POST", "/api/totp/credentials", "install-1", &nonce);
-        let envelope = seal_request(&pair.public_key, "application/json", b"{}", &aad).unwrap();
+        let aad = request_aad(
+            DESKTOP,
+            "POST",
+            "/api/totp/credentials",
+            "install-1",
+            &nonce,
+        );
+        let envelope =
+            seal_request(DESKTOP, &pair.public_key, "application/json", b"{}", &aad).unwrap();
         assert_eq!(
-            open_response(&pair.private_key, &envelope, &aad),
+            open_response(DESKTOP, &pair.private_key, &envelope, &aad),
             Err(TransportError::Crypto)
         );
     }
@@ -462,7 +562,7 @@ mod tests {
             serde_json::json!(null),
         ] {
             assert_eq!(
-                open_response(&device.private_key, &body, aad),
+                open_response(DESKTOP, &device.private_key, &body, aad),
                 Err(TransportError::BadEnvelope)
             );
             assert!(!looks_sealed(&body));
@@ -471,28 +571,76 @@ mod tests {
 
     #[test]
     fn frames_pad_to_4096_blocks_and_carry_the_media_type() {
-        let framed = frame(b"12345", "application/json", REQUEST_MAGIC).unwrap();
+        let framed = frame(b"12345", "application/json", DESKTOP.request_magic()).unwrap();
         assert_eq!(framed.len(), 4096);
-        let (media, body) = unframe(&framed, REQUEST_MAGIC).unwrap();
+        let (media, body) = unframe(&framed, DESKTOP.request_magic()).unwrap();
         assert_eq!(media, "application/json");
         assert_eq!(body, b"12345");
 
-        let big = frame(&vec![7u8; 5000], "application/json", REQUEST_MAGIC).unwrap();
+        let big = frame(
+            &vec![7u8; 5000],
+            "application/json",
+            DESKTOP.request_magic(),
+        )
+        .unwrap();
         assert_eq!(big.len(), 8192);
     }
 
     #[test]
     fn a_truncated_frame_is_refused() {
-        let framed = frame(b"12345", "application/json", REQUEST_MAGIC).unwrap();
+        let framed = frame(b"12345", "application/json", DESKTOP.request_magic()).unwrap();
         assert_eq!(
-            unframe(&framed[..8], REQUEST_MAGIC),
+            unframe(&framed[..8], DESKTOP.request_magic()),
             Err(TransportError::BadEnvelope)
         );
         let mut lying = framed.clone();
         lying[6..10].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(
-            unframe(&lying, REQUEST_MAGIC),
+            unframe(&lying, DESKTOP.request_magic()),
             Err(TransportError::BadEnvelope)
+        );
+    }
+
+    #[test]
+    fn one_clients_envelopes_are_refused_by_the_other() {
+        let device = generate_keypair();
+        let nonce = new_request_nonce();
+        let android = ClientKind::Android;
+        let aad = response_aad(
+            android,
+            "GET",
+            android.sync_route(),
+            200,
+            "install-1",
+            &nonce,
+        );
+        let envelope =
+            server_seal_response(android, &device.public_key, "application/json", b"{}", &aad)
+                .unwrap();
+        assert_eq!(
+            open_response(android, &device.private_key, &envelope, &aad)
+                .unwrap()
+                .1,
+            b"{}"
+        );
+        assert_eq!(
+            open_response(DESKTOP, &device.private_key, &envelope, &aad),
+            Err(TransportError::Crypto)
+        );
+
+        let server = generate_keypair();
+        let aad = request_aad(
+            DESKTOP,
+            "POST",
+            "/api/totp/credentials",
+            "install-1",
+            &nonce,
+        );
+        let envelope =
+            seal_request(DESKTOP, &server.public_key, "application/json", b"{}", &aad).unwrap();
+        assert_eq!(
+            server_open_request(android, &server.private_key, &envelope, &aad),
+            Err(TransportError::Crypto)
         );
     }
 }

@@ -30,7 +30,7 @@ pub fn decode_qr_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use image::Luma;
     use qrcode::{Color, QrCode};
@@ -60,7 +60,7 @@ mod tests {
         img
     }
 
-    fn qr_png_bytes(payload: &str) -> Vec<u8> {
+    pub(crate) fn qr_png_bytes(payload: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
         image::DynamicImage::ImageLuma8(qr_gray(payload))
             .write_to(

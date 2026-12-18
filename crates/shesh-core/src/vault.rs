@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5,7 +7,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use data_encoding::BASE64;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -31,6 +33,8 @@ pub enum VaultError {
     FileNotFound,
     #[error("io_error")]
     Io(#[from] std::io::Error),
+    #[error("io_error")]
+    NotDurable(std::io::Error),
     #[error("corrupt_vault")]
     Corrupt,
     #[error("wrong_password_or_corrupt")]
@@ -49,6 +53,18 @@ pub enum VaultError {
     FolderNameTooLong,
     #[error("folder_name_taken")]
     FolderNameTaken,
+}
+
+impl VaultError {
+    pub fn after_commit(&self) -> bool {
+        matches!(self, VaultError::NotDurable(_))
+    }
+}
+
+pub(crate) fn reached_disk(saved: &Result<(), VaultError>) -> bool {
+    saved
+        .as_ref()
+        .map_or_else(VaultError::after_commit, |()| true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -271,6 +287,7 @@ impl Default for KdfConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct Vault {
     path: PathBuf,
     data: VaultData,
@@ -298,9 +315,9 @@ fn now_unix() -> i64 {
 }
 
 fn random_bytes(len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
-    buf
+    std::iter::repeat_with(|| rand::rngs::OsRng.gen::<u8>())
+        .take(len)
+        .collect()
 }
 
 fn random_array<const N: usize>() -> [u8; N] {
@@ -331,25 +348,132 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-    let tmp = with_suffix(path, ".tmp");
-    let bak = with_suffix(path, ".bak");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavedFile {
+    Backup,
+    Vault,
+}
 
-    std::fs::write(&tmp, bytes)?;
-    if path.exists() {
-        std::fs::copy(path, &bak)?;
-    }
-    std::fs::rename(&tmp, path)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveStep {
+    Write,
+    SyncFile,
+    Rename,
+    SyncDir,
+}
+
+#[cfg(not(test))]
+fn injected_fault(_: SavedFile, _: SaveStep) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn read_install_header(path: &Path) -> Option<crate::install::InstallState> {
-    let raw = std::fs::read(path).ok()?;
-    let env: Envelope = serde_json::from_slice(&raw).ok()?;
-    if env.format != FORMAT_TAG {
-        return None;
+#[cfg(test)]
+use save_faults::injected_fault;
+
+#[cfg(test)]
+pub(crate) mod save_faults {
+    use super::{SaveStep, SavedFile};
+    use std::cell::Cell;
+
+    pub(crate) const EVERY_STEP: [(SavedFile, SaveStep); 8] = [
+        (SavedFile::Backup, SaveStep::Write),
+        (SavedFile::Backup, SaveStep::SyncFile),
+        (SavedFile::Backup, SaveStep::Rename),
+        (SavedFile::Backup, SaveStep::SyncDir),
+        (SavedFile::Vault, SaveStep::Write),
+        (SavedFile::Vault, SaveStep::SyncFile),
+        (SavedFile::Vault, SaveStep::Rename),
+        (SavedFile::Vault, SaveStep::SyncDir),
+    ];
+
+    thread_local! {
+        static ARMED: Cell<Option<(SavedFile, SaveStep)>> = const { Cell::new(None) };
     }
-    env.install
+
+    pub(crate) fn fail_once_at(file: SavedFile, step: SaveStep) {
+        ARMED.with(|armed| armed.set(Some((file, step))));
+    }
+
+    pub(crate) fn passed_commit_point(file: SavedFile, step: SaveStep) -> bool {
+        (file, step) == (SavedFile::Vault, SaveStep::SyncDir)
+    }
+
+    pub(super) fn injected_fault(file: SavedFile, step: SaveStep) -> std::io::Result<()> {
+        if ARMED.with(|armed| armed.get()) != Some((file, step)) {
+            return Ok(());
+        }
+        ARMED.with(|armed| armed.set(None));
+        Err(std::io::Error::other("injected_fault"))
+    }
+}
+
+fn save_step<T>(
+    file: SavedFile,
+    step: SaveStep,
+    op: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    injected_fault(file, step)?;
+    op()
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn replace_file(file: SavedFile, tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let out = save_step(file, SaveStep::Write, || {
+        let mut out = File::create(tmp)?;
+        out.write_all(bytes)?;
+        Ok(out)
+    })?;
+    save_step(file, SaveStep::SyncFile, || out.sync_all())?;
+    drop(out);
+    save_step(file, SaveStep::Rename, || std::fs::rename(tmp, target))
+}
+
+fn write_copy(file: SavedFile, target: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let tmp = with_suffix(target, ".tmp");
+    if let Err(e) = replace_file(file, &tmp, target, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(VaultError::Io(e));
+    }
+    let dir = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    save_step(file, SaveStep::SyncDir, || sync_dir(dir)).map_err(|e| match file {
+        SavedFile::Backup => VaultError::Io(e),
+        SavedFile::Vault => VaultError::NotDurable(e),
+    })
+}
+
+fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    write_copy(SavedFile::Backup, &with_suffix(path, ".bak"), bytes)?;
+    write_copy(SavedFile::Vault, path, bytes)
+}
+
+pub fn read_install_header(
+    path: &Path,
+) -> Result<Option<crate::install::InstallState>, VaultError> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(VaultError::Io(e)),
+    };
+    let Ok(env) = serde_json::from_slice::<Envelope>(&raw) else {
+        return Ok(None);
+    };
+    Ok(if env.format == FORMAT_TAG {
+        env.install
+    } else {
+        None
+    })
 }
 
 pub fn write_install_header(
@@ -369,7 +493,49 @@ pub fn write_install_header(
     }
     env.install = Some(install.clone());
     let bytes = serde_json::to_vec_pretty(&env).map_err(|_| VaultError::Serialization)?;
-    atomic_write(path, &bytes)
+    write_durably(path, &bytes)
+}
+
+struct Sealed {
+    env: Envelope,
+    salt: Vec<u8>,
+    nonce: [u8; NONCE_LEN],
+    ciphertext: Vec<u8>,
+}
+
+fn read_sealed(path: &Path) -> Result<Sealed, VaultError> {
+    if !path.exists() {
+        return Err(VaultError::FileNotFound);
+    }
+
+    let raw = std::fs::read(path)?;
+    let env: Envelope = serde_json::from_slice(&raw).map_err(|_| VaultError::Corrupt)?;
+
+    if env.format != FORMAT_TAG || env.version != FORMAT_VERSION {
+        return Err(VaultError::Corrupt);
+    }
+    if env.kdf.algo != "argon2id" {
+        return Err(VaultError::Corrupt);
+    }
+
+    let salt = BASE64
+        .decode(env.kdf.salt.as_bytes())
+        .map_err(|_| VaultError::Corrupt)?;
+    let nonce_bytes = BASE64
+        .decode(env.nonce.as_bytes())
+        .map_err(|_| VaultError::Corrupt)?;
+    let ciphertext = BASE64
+        .decode(env.data.as_bytes())
+        .map_err(|_| VaultError::Corrupt)?;
+
+    let nonce: [u8; NONCE_LEN] = nonce_bytes.try_into().map_err(|_| VaultError::Corrupt)?;
+
+    Ok(Sealed {
+        env,
+        salt,
+        nonce,
+        ciphertext,
+    })
 }
 
 impl Vault {
@@ -378,6 +544,16 @@ impl Vault {
     }
 
     pub fn create_with_install(
+        path: impl AsRef<Path>,
+        master_password: &str,
+        install: Option<crate::install::InstallState>,
+    ) -> Result<Vault, VaultError> {
+        let vault = Vault::new_unsaved(path, master_password, install)?;
+        vault.save()?;
+        Ok(vault)
+    }
+
+    pub(crate) fn new_unsaved(
         path: impl AsRef<Path>,
         master_password: &str,
         install: Option<crate::install::InstallState>,
@@ -428,44 +604,43 @@ impl Vault {
             key,
             install,
         };
-        vault.save()?;
         Ok(vault)
     }
 
     pub fn unlock(path: impl AsRef<Path>, master_password: &str) -> Result<Vault, VaultError> {
         let path = path.as_ref().to_path_buf();
-        if !path.exists() {
-            return Err(VaultError::FileNotFound);
+        let sealed = read_sealed(&path)?;
+        let kdf = &sealed.env.kdf;
+        let key = derive_key(master_password, &sealed.salt, kdf.m_kib, kdf.t, kdf.p)?;
+        Vault::open_sealed(path, sealed, key)
+    }
+
+    pub fn unlock_with_key(path: impl AsRef<Path>, key: &[u8]) -> Result<Vault, VaultError> {
+        let path = path.as_ref().to_path_buf();
+        let sealed = read_sealed(&path)?;
+        if key.len() != KEY_LEN {
+            return Err(VaultError::WrongPasswordOrCorrupt);
         }
+        let mut held = Zeroizing::new([0u8; KEY_LEN]);
+        held.copy_from_slice(key);
+        Vault::open_sealed(path, sealed, held)
+    }
 
-        let raw = std::fs::read(&path)?;
-        let env: Envelope = serde_json::from_slice(&raw).map_err(|_| VaultError::Corrupt)?;
-
-        if env.format != FORMAT_TAG || env.version != FORMAT_VERSION {
-            return Err(VaultError::Corrupt);
-        }
-        if env.kdf.algo != "argon2id" {
-            return Err(VaultError::Corrupt);
-        }
-
-        let salt = BASE64
-            .decode(env.kdf.salt.as_bytes())
-            .map_err(|_| VaultError::Corrupt)?;
-        let nonce_bytes = BASE64
-            .decode(env.nonce.as_bytes())
-            .map_err(|_| VaultError::Corrupt)?;
-        let ciphertext = BASE64
-            .decode(env.data.as_bytes())
-            .map_err(|_| VaultError::Corrupt)?;
-
-        let nonce_bytes: [u8; NONCE_LEN] =
-            nonce_bytes.try_into().map_err(|_| VaultError::Corrupt)?;
-
-        let key = derive_key(master_password, &salt, env.kdf.m_kib, env.kdf.t, env.kdf.p)?;
+    fn open_sealed(
+        path: PathBuf,
+        sealed: Sealed,
+        key: Zeroizing<[u8; KEY_LEN]>,
+    ) -> Result<Vault, VaultError> {
+        let Sealed {
+            env,
+            salt,
+            nonce,
+            ciphertext,
+        } = sealed;
 
         let key_bytes: &Key<Aes256Gcm> = (&*key).into();
         let cipher = Aes256Gcm::new(key_bytes);
-        let nonce = Nonce::from(nonce_bytes);
+        let nonce = Nonce::from(nonce);
         let aad = header_aad(&env);
         let opened = cipher.decrypt(
             &nonce,
@@ -494,6 +669,10 @@ impl Vault {
         })
     }
 
+    pub fn vault_key(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        self.key.clone()
+    }
+
     pub fn save(&self) -> Result<(), VaultError> {
         let plaintext =
             Zeroizing::new(serde_json::to_vec(&self.data).map_err(|_| VaultError::Serialization)?);
@@ -511,7 +690,7 @@ impl Vault {
             },
             nonce: BASE64.encode(&nonce_bytes),
             data: String::new(),
-            install: read_install_header(&self.path).or_else(|| self.install.clone()),
+            install: read_install_header(&self.path)?.or_else(|| self.install.clone()),
         };
 
         let key_bytes: &Key<Aes256Gcm> = (&*self.key).into();
@@ -531,7 +710,7 @@ impl Vault {
 
         let bytes = serde_json::to_vec_pretty(&env).map_err(|_| VaultError::Serialization)?;
 
-        atomic_write(&self.path, &bytes)
+        write_durably(&self.path, &bytes)
     }
 
     pub fn path(&self) -> &Path {
@@ -732,16 +911,14 @@ impl Vault {
     pub fn change_master_password(&mut self, new_password: &str) -> Result<(), VaultError> {
         let salt = random_bytes(SALT_LEN);
         let key = derive_key(new_password, &salt, self.kdf.m_kib, self.kdf.t, self.kdf.p)?;
-        self.kdf.salt = salt;
-        self.key = key;
-        self.save()?;
-
-        let path = self.path().to_path_buf();
-        let bak = with_suffix(&path, ".bak");
-        if bak.exists() {
-            std::fs::copy(&path, &bak)?;
+        let mut next = self.clone();
+        next.kdf.salt = salt;
+        next.key = key;
+        let saved = next.save();
+        if reached_disk(&saved) {
+            *self = next;
         }
-        Ok(())
+        saved
     }
 
     pub fn data(&self) -> &VaultData {
@@ -1061,12 +1238,14 @@ mod tests {
         let mut v = Vault::create(&path, &password).unwrap();
         assert!(path.exists());
         assert!(!tmp.exists(), "tmp must not linger after save");
-        assert!(!bak.exists());
+        assert!(bak.exists(), "every save writes the backup first");
+        assert!(!with_suffix(&bak, ".tmp").exists());
 
         v.add_credential(sample_credential("Acme", "JBSWY3DPEHPK3PXP"));
         v.save().unwrap();
         assert!(!tmp.exists(), "tmp must not linger after save");
-        assert!(bak.exists(), "bak must exist after overwriting");
+        assert!(!with_suffix(&bak, ".tmp").exists());
+        assert_eq!(std::fs::read(&bak).unwrap(), std::fs::read(&path).unwrap());
     }
 
     #[test]
@@ -1608,7 +1787,10 @@ mod tests {
         write_install_header(&path, &install("id-1", r"D:\Portable\Shesh")).unwrap();
 
         assert_eq!(crypto_fields(&path), before, "ciphertext must not change");
-        assert_eq!(read_install_header(&path).unwrap().install_id, "id-1");
+        assert_eq!(
+            read_install_header(&path).unwrap().unwrap().install_id,
+            "id-1"
+        );
 
         let v = Vault::unlock(&path, &password).unwrap();
         assert_eq!(v.list_credentials().len(), 1);
@@ -1629,7 +1811,7 @@ mod tests {
         write_install_header(&path, &next).unwrap();
 
         assert_eq!(crypto_fields(&path), after_first);
-        let back = read_install_header(&path).unwrap();
+        let back = read_install_header(&path).unwrap().unwrap();
         assert_eq!(back, next);
     }
 
@@ -1644,10 +1826,16 @@ mod tests {
 
         v.add_credential(sample_credential("Acme", "JBSWY3DPEHPK3PXP"));
         v.save().unwrap();
-        assert_eq!(read_install_header(&path).unwrap().install_id, "id-locked");
+        assert_eq!(
+            read_install_header(&path).unwrap().unwrap().install_id,
+            "id-locked"
+        );
 
         v.change_master_password(&new_password).unwrap();
-        assert_eq!(read_install_header(&path).unwrap().install_id, "id-locked");
+        assert_eq!(
+            read_install_header(&path).unwrap().unwrap().install_id,
+            "id-locked"
+        );
         assert!(Vault::unlock(&path, &new_password).is_ok());
     }
 
@@ -1657,12 +1845,12 @@ mod tests {
         let (_dir, path) = tmp_vault_path();
         let seed = install("id-seed", r"D:\Shesh");
         let v = Vault::create_with_install(&path, &password, Some(seed.clone())).unwrap();
-        assert_eq!(read_install_header(&path).unwrap(), seed);
+        assert_eq!(read_install_header(&path).unwrap().unwrap(), seed);
         drop(v);
         let mut v = Vault::unlock(&path, &password).unwrap();
         v.add_credential(sample_credential("Acme", "JBSWY3DPEHPK3PXP"));
         v.save().unwrap();
-        assert_eq!(read_install_header(&path).unwrap(), seed);
+        assert_eq!(read_install_header(&path).unwrap().unwrap(), seed);
     }
 
     #[test]
@@ -1680,7 +1868,7 @@ mod tests {
         assert_eq!(env["version"], FORMAT_VERSION);
         std::fs::write(&path, serde_json::to_vec(&env).unwrap()).unwrap();
 
-        assert!(read_install_header(&path).is_none());
+        assert!(read_install_header(&path).unwrap().is_none());
         let v = Vault::unlock(&path, &password).unwrap();
         assert_eq!(v.list_credentials().len(), 1);
     }
@@ -1688,7 +1876,7 @@ mod tests {
     #[test]
     fn header_access_on_a_missing_or_foreign_file_is_not_a_panic() {
         let (dir, path) = tmp_vault_path();
-        assert!(read_install_header(&path).is_none());
+        assert!(read_install_header(&path).unwrap().is_none());
         assert!(matches!(
             write_install_header(&path, &install("x", "y")),
             Err(VaultError::FileNotFound)
@@ -1696,7 +1884,7 @@ mod tests {
 
         let foreign = dir.path().join("notes.txt");
         std::fs::write(&foreign, b"just some text").unwrap();
-        assert!(read_install_header(&foreign).is_none());
+        assert!(read_install_header(&foreign).unwrap().is_none());
         assert!(matches!(
             write_install_header(&foreign, &install("x", "y")),
             Err(VaultError::Corrupt)
@@ -1896,7 +2084,7 @@ mod tests {
         header.forced_skips_used = 2;
         write_install_header(&path, &header).unwrap();
 
-        assert_eq!(read_install_header(&path).unwrap(), header);
+        assert_eq!(read_install_header(&path).unwrap().unwrap(), header);
         let v = Vault::unlock(&path, &password).unwrap();
         assert_eq!(v.list_credentials().len(), 1);
     }
@@ -1914,7 +2102,7 @@ mod tests {
         let bak = with_suffix(&path, ".bak");
         assert!(bak.exists());
         let backed_up = Vault::unlock(&bak, &password).unwrap();
-        assert_eq!(backed_up.list_credentials().len(), 1);
+        assert_eq!(backed_up.list_credentials().len(), 2);
     }
 
     #[test]
@@ -2019,5 +2207,315 @@ mod tests {
         v.update_credential(b, |c| *c = cleared).unwrap();
         v.remove_folder(home).unwrap();
         assert!(!v.get_credential(b).unwrap().pending.any());
+    }
+
+    fn random_secret() -> String {
+        data_encoding::BASE32_NOPAD.encode(&random_bytes(20))
+    }
+
+    fn labels_in(path: &Path, password: &str) -> Vec<String> {
+        Vault::unlock(path, password)
+            .unwrap()
+            .list_credentials()
+            .iter()
+            .map(|c| c.label.clone())
+            .collect()
+    }
+
+    fn leftover_tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn a_save_that_fails_at_any_step_leaves_both_files_openable() {
+        for (file, step) in save_faults::EVERY_STEP {
+            let password = Uuid::new_v4().to_string();
+            let (dir, path) = tmp_vault_path();
+            let bak = with_suffix(&path, ".bak");
+            let mut v = Vault::create(&path, &password).unwrap();
+            v.add_credential(sample_credential("Old", &random_secret()));
+            v.save().unwrap();
+
+            v.add_credential(sample_credential("New", &random_secret()));
+            save_faults::fail_once_at(file, step);
+            let err = v.save().unwrap_err();
+
+            let after_commit = save_faults::passed_commit_point(file, step);
+            assert_eq!(err.after_commit(), after_commit, "{file:?} {step:?}");
+            assert!(
+                leftover_tmp_files(dir.path()).is_empty(),
+                "{file:?} {step:?} left a tmp file"
+            );
+            let expected_vault: &[&str] = if after_commit {
+                &["Old", "New"]
+            } else {
+                &["Old"]
+            };
+            assert_eq!(
+                labels_in(&path, &password),
+                expected_vault,
+                "{file:?} {step:?}"
+            );
+            let backup_is_new = file == SavedFile::Vault || step == SaveStep::SyncDir;
+            let expected_backup: &[&str] = if backup_is_new {
+                &["Old", "New"]
+            } else {
+                &["Old"]
+            };
+            assert_eq!(
+                labels_in(&bak, &password),
+                expected_backup,
+                "{file:?} {step:?}"
+            );
+
+            v.save().unwrap();
+            assert_eq!(labels_in(&path, &password), ["Old", "New"]);
+            assert_eq!(labels_in(&bak, &password), ["Old", "New"]);
+        }
+    }
+
+    #[test]
+    fn a_backup_newer_than_the_vault_still_opens() {
+        let password = Uuid::new_v4().to_string();
+        let (_dir, path) = tmp_vault_path();
+        let mut v = Vault::create(&path, &password).unwrap();
+        v.add_credential(sample_credential("Newer", &random_secret()));
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::Rename);
+        v.save().unwrap_err();
+
+        let bak = with_suffix(&path, ".bak");
+        assert_eq!(labels_in(&bak, &password), ["Newer"]);
+        assert!(labels_in(&path, &password).is_empty());
+    }
+
+    #[test]
+    fn an_install_header_write_goes_through_the_same_save_path() {
+        let password = Uuid::new_v4().to_string();
+        let (dir, path) = tmp_vault_path();
+        Vault::create(&path, &password).unwrap();
+
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncFile);
+        write_install_header(&path, &install("id-1", "")).unwrap_err();
+        assert!(leftover_tmp_files(dir.path()).is_empty());
+        assert!(read_install_header(&path).unwrap().is_none());
+        let bak = with_suffix(&path, ".bak");
+        assert_eq!(
+            read_install_header(&bak).unwrap().unwrap().install_id,
+            "id-1"
+        );
+
+        write_install_header(&path, &install("id-2", "")).unwrap();
+        assert_eq!(
+            read_install_header(&path).unwrap().unwrap().install_id,
+            "id-2"
+        );
+        assert_eq!(
+            read_install_header(&bak).unwrap().unwrap().install_id,
+            "id-2"
+        );
+    }
+
+    #[test]
+    fn the_vault_key_opens_the_vault_without_the_password() {
+        let password = Uuid::new_v4().to_string();
+        let (_dir, path) = tmp_vault_path();
+        let mut v = Vault::create(&path, &password).unwrap();
+        v.add_credential(sample_credential("Keyed", &random_secret()));
+        v.save().unwrap();
+
+        let key = v.vault_key();
+        assert_eq!(key.len(), 32);
+        let opened = Vault::unlock_with_key(&path, key.as_slice()).unwrap();
+        assert_eq!(opened.list_credentials()[0].label, "Keyed");
+        assert_eq!(opened.vault_key(), key);
+
+        let mut again = opened;
+        again.add_credential(sample_credential("Second", &random_secret()));
+        again.save().unwrap();
+        assert_eq!(labels_in(&path, &password), ["Keyed", "Second"]);
+    }
+
+    #[test]
+    fn a_wrong_key_fails_like_a_wrong_password() {
+        let password = Uuid::new_v4().to_string();
+        let (_dir, path) = tmp_vault_path();
+        Vault::create(&path, &password).unwrap();
+
+        for key in [random_bytes(KEY_LEN), random_bytes(KEY_LEN - 1), Vec::new()] {
+            assert!(matches!(
+                Vault::unlock_with_key(&path, &key),
+                Err(VaultError::WrongPasswordOrCorrupt)
+            ));
+        }
+        assert!(matches!(
+            Vault::unlock_with_key(path.with_extension("missing"), &random_bytes(KEY_LEN)),
+            Err(VaultError::FileNotFound)
+        ));
+    }
+
+    #[test]
+    fn the_old_key_fails_after_a_password_change() {
+        let password = Uuid::new_v4().to_string();
+        let new_password = Uuid::new_v4().to_string();
+        let (_dir, path) = tmp_vault_path();
+        let mut v = Vault::create(&path, &password).unwrap();
+        let old_key = v.vault_key();
+
+        v.change_master_password(&new_password).unwrap();
+
+        assert_ne!(v.vault_key(), old_key);
+        assert!(matches!(
+            Vault::unlock_with_key(&path, old_key.as_slice()),
+            Err(VaultError::WrongPasswordOrCorrupt)
+        ));
+        assert!(Vault::unlock_with_key(&path, v.vault_key().as_slice()).is_ok());
+        assert!(Vault::unlock(&path, &new_password).is_ok());
+    }
+
+    #[test]
+    fn a_failed_password_change_keeps_the_old_key_in_memory() {
+        let password = Uuid::new_v4().to_string();
+        let (_dir, path) = tmp_vault_path();
+        let mut v = Vault::create(&path, &password).unwrap();
+        let old_key = v.vault_key();
+
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::Rename);
+        v.change_master_password(&Uuid::new_v4().to_string())
+            .unwrap_err();
+        assert_eq!(v.vault_key(), old_key);
+        assert!(Vault::unlock(&path, &password).is_ok());
+
+        let new_password = Uuid::new_v4().to_string();
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
+        assert!(v
+            .change_master_password(&new_password)
+            .unwrap_err()
+            .after_commit());
+        assert_ne!(v.vault_key(), old_key);
+        assert!(Vault::unlock(&path, &new_password).is_ok());
+    }
+
+    fn seal_as_version_2(path: &Path, password: &str, plaintext: &[u8]) {
+        let salt = random_bytes(SALT_LEN);
+        let (m_kib, t, p) = (1024, 1, 1);
+        let key = derive_key(password, &salt, m_kib, t, p).unwrap();
+        let nonce = random_array::<NONCE_LEN>();
+        let mut env = Envelope {
+            format: FORMAT_TAG.to_string(),
+            version: 2,
+            kdf: KdfEnvelope {
+                algo: "argon2id".to_string(),
+                m_kib,
+                t,
+                p,
+                salt: BASE64.encode(&salt),
+            },
+            nonce: BASE64.encode(&nonce),
+            data: String::new(),
+            install: None,
+        };
+        let cipher = Aes256Gcm::new((&*key).into());
+        let aad = header_aad(&env);
+        let ciphertext = cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        env.data = BASE64.encode(&ciphertext);
+        std::fs::write(path, serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_vault_written_by_the_first_core_release_opens_saves_and_reopens() {
+        let password = Uuid::new_v4().to_string();
+        let secret = random_secret();
+        let token = Uuid::new_v4().to_string();
+        let credential_id = Uuid::new_v4();
+        let folder_id = Uuid::new_v4();
+        let plaintext = serde_json::json!({
+            "credentials": [{
+                "id": credential_id,
+                "label": "Example",
+                "account": "user@example.com",
+                "secret_base32": secret,
+                "algorithm": "SHA1",
+                "digits": 6,
+                "period": 30,
+                "folder_ids": [folder_id],
+                "logo": null,
+                "server_id": "c-1",
+                "created_at": 1_700_000_000,
+                "updated_at": 1_700_000_100,
+                "deleted": false,
+                "is_shared": false,
+                "shared_by": null,
+                "collection_ids": [],
+                "server_revision": 3,
+                "pending": {"identity": false, "folders": true, "totp": false}
+            }],
+            "folders": [{
+                "id": folder_id,
+                "name": "Work",
+                "server_id": null,
+                "position": 0,
+                "updated_at": 1_700_000_000,
+                "deleted": false,
+                "pending_rename": false
+            }],
+            "org_collections": [],
+            "meta": {
+                "created_at": 1_700_000_000,
+                "last_modified": 1_700_000_100,
+                "server_url": "https://example.com",
+                "access_token": token,
+                "linked_email": "user@example.com",
+                "linked_language": "en",
+                "last_sync_at": 1_700_000_050,
+                "plan_max_credentials": 10,
+                "linked_user_id": "u-1",
+                "client_policy": null,
+                "linked_org_name": null,
+                "autolock_minutes": 15,
+                "last_server_check": 1_700_000_050,
+                "transport_private_key": null,
+                "transport_public_key": null,
+                "transport_server_public_key": null,
+                "server_denied": false
+            }
+        });
+        let (_dir, path) = tmp_vault_path();
+        seal_as_version_2(&path, &password, &serde_json::to_vec(&plaintext).unwrap());
+
+        let mut v = Vault::unlock(&path, &password).unwrap();
+        let c = v.get_credential(credential_id).unwrap();
+        assert_eq!(c.secret_base32, secret);
+        assert_eq!(c.folder_ids, vec![folder_id]);
+        assert!(c.pending.folders);
+        assert_eq!(v.access_token(), Some(token.as_str()));
+        assert_eq!(v.autolock_minutes(), 15);
+
+        v.add_credential(sample_credential("Added", &random_secret()));
+        v.save().unwrap();
+
+        let reopened = Vault::unlock(&path, &password).unwrap();
+        assert_eq!(reopened.list_credentials().len(), 2);
+        assert_eq!(
+            reopened
+                .get_credential(credential_id)
+                .unwrap()
+                .secret_base32,
+            secret
+        );
+        assert_eq!(reopened.list_folders()[0].name, "Work");
+        assert_eq!(reopened.access_token(), Some(token.as_str()));
+        assert_eq!(envelope_of(&path)["kdf"]["m_kib"], 1024);
     }
 }
