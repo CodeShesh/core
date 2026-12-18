@@ -129,6 +129,19 @@ fn a_link_starts_and_polls_through_the_apps_http_client() {
     );
     assert!(!polled.connected);
     assert_eq!(core.link_finalize().unwrap_err().code(), "no_pending_link");
+    let pending = core.pending_link().unwrap().unwrap();
+    assert_eq!(pending.connect_url, started.connect_url);
+    assert_eq!(pending.server_url, "https://shesh.example.test");
+    assert_eq!(
+        core.account_info(http.clone()).unwrap_err().code(),
+        "link_in_progress"
+    );
+    core.link_cancel().unwrap();
+    assert_eq!(core.pending_link().unwrap(), None);
+    assert_eq!(
+        core.account_info(http.clone()).unwrap_err().code(),
+        "not_linked"
+    );
     let sent = http.sent();
     assert_eq!(sent.len(), 2);
     assert_eq!(

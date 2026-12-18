@@ -814,6 +814,7 @@ pub fn wipe_account_data(data: &mut VaultData, now: i64) -> UnlinkWipe {
     data.meta.transport_private_key = None;
     data.meta.transport_public_key = None;
     data.meta.transport_server_public_key = None;
+    data.meta.pending_link = None;
     data.meta.last_modified = now;
 
     stats
@@ -991,6 +992,7 @@ mod tests {
                 transport_public_key: None,
                 transport_server_public_key: None,
                 server_denied: false,
+                pending_link: None,
             },
         }
     }

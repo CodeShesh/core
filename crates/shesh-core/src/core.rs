@@ -46,7 +46,6 @@ struct State {
     last_activity: Option<Instant>,
     install: Option<InstallState>,
     update_base: Option<String>,
-    pending_link: Option<account::PendingLink>,
     needs_reauth: bool,
     last_server_contact: u64,
     net: account::NetState,

@@ -10,12 +10,13 @@ use crate::api::{
     HttpErr, TransportCtx, DEFAULT_SERVER_URL, LIMIT_ERR, TRANSPORT_ERR,
 };
 use crate::dto::{
-    AccountUnlinkedDto, LinkDisconnectedDto, LinkPollDto, LinkStartDto, LinkStatusDto, SyncReport,
+    AccountUnlinkedDto, LinkDisconnectedDto, LinkPollDto, LinkStartDto, LinkStatusDto,
+    PendingLinkDto, SyncReport,
 };
 use crate::error::{map_vault_err, CoreError};
 use crate::http::{Http, HttpError, HttpHeader, HttpRequest, HttpResponse};
 use crate::sync::{self, CredentialPush, FolderPush, NetGate, NetHealth, SyncPullResponse};
-use crate::vault::{reached_disk, Credential, PendingEdits, Vault};
+use crate::vault::{reached_disk, Credential, PendingEdits, PendingLink, Vault};
 
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
@@ -27,6 +28,12 @@ pub(super) const CANCELLED_ERR: &str = "cancelled";
 
 const SKIPPED_ERR: &str = "operation_skipped";
 
+const LINK_IN_PROGRESS_ERR: &str = "link_in_progress";
+
+const LINK_EXPIRED_ERR: &str = "link_expired";
+
+const PENDING_LINK_WINDOW_SECONDS: i64 = 900;
+
 const ME_ROUTE: &str = "/api/users/me";
 
 const PHONES_ROUTE: &str = "/api/users/me/phones";
@@ -36,18 +43,6 @@ const FOLDERS_ROUTE: &str = "/api/totp/folders";
 const CREDENTIALS_ROUTE: &str = "/api/totp/credentials";
 
 const HEARTBEAT_MIN_GAP_SECONDS: u64 = 90;
-
-pub(super) struct PendingLink {
-    server_url: String,
-    token: String,
-    access_token: Option<String>,
-    email: Option<String>,
-    language: Option<String>,
-    install_id: String,
-    transport_private_key: String,
-    transport_public_key: String,
-    transport_server_public_key: Option<String>,
-}
 
 #[derive(Default)]
 pub(super) struct NetState {
@@ -399,8 +394,32 @@ fn revoke_this_device(
     }
 }
 
+fn awaits_answer(pending: &PendingLink) -> bool {
+    pending.access_token.is_none()
+}
+
+fn outlived_its_window(pending: &PendingLink) -> bool {
+    awaits_answer(pending)
+        && (now_unix() as i64).saturating_sub(pending.started_at) >= PENDING_LINK_WINDOW_SECONDS
+}
+
+fn live_pending_link(vault: &Vault) -> Option<&PendingLink> {
+    vault.pending_link().filter(|p| !outlived_its_window(p))
+}
+
+fn link_poll_dto(pending: &PendingLink) -> LinkPollDto {
+    LinkPollDto {
+        connected: !awaits_answer(pending),
+        email: pending.email.clone(),
+        language: pending.language.clone(),
+    }
+}
+
 fn link_snapshot(state: &State) -> Result<(String, String), CoreError> {
     let v = state.vault.as_ref().ok_or("locked")?;
+    if live_pending_link(v).is_some() {
+        return Err(LINK_IN_PROGRESS_ERR.into());
+    }
     sync::link_identity(v.data()).ok_or("not_linked")?;
     Ok((
         v.server_url().unwrap_or(DEFAULT_SERVER_URL).to_string(),
@@ -582,6 +601,7 @@ impl Core {
         let install_id = self.install_state()?.install_id;
         let op = {
             let mut state = self.lock_state()?;
+            state.vault.as_ref().ok_or("locked")?;
             state.bump_link_epoch();
             Operation::new(self, http, &state)
         };
@@ -618,25 +638,78 @@ impl Core {
 
         let connect_url = kind.approval_url(&server, &token);
 
-        op.current_state()?.pending_link = Some(PendingLink {
+        let mut state = op.current_state()?;
+        let mut next = state.vault.as_ref().ok_or("locked")?.clone();
+        next.set_pending_link(Some(PendingLink {
             server_url: server,
             token: token.clone(),
-            access_token: None,
-            email: None,
-            language: None,
+            started_at: now_unix() as i64,
             install_id,
             transport_private_key: keys.private_key,
             transport_public_key: keys.public_key,
+            access_token: None,
+            email: None,
+            language: None,
             transport_server_public_key: None,
-        });
+        }));
+        commit(&mut state, next)?;
 
         Ok(LinkStartDto { token, connect_url })
     }
 
+    pub fn pending_link(&self) -> Result<Option<PendingLinkDto>, CoreError> {
+        let state = self.lock_state()?;
+        let v = state.vault.as_ref().ok_or("locked")?;
+        Ok(live_pending_link(v).map(|p| PendingLinkDto {
+            server_url: p.server_url.clone(),
+            connect_url: self.host.client.approval_url(&p.server_url, &p.token),
+            started_at: p.started_at,
+        }))
+    }
+
+    pub fn link_cancel(&self) -> Result<(), CoreError> {
+        let mut state = self.lock_state()?;
+        let v = state.vault.as_ref().ok_or("locked")?;
+        if v.pending_link().is_none() {
+            state.bump_link_epoch();
+            return Ok(());
+        }
+        let mut next = v.clone();
+        next.set_pending_link(None);
+        commit_then(&mut state, next, State::bump_link_epoch)
+    }
+
+    fn settle_pending_link(
+        &self,
+        token: &str,
+        settle: impl FnOnce(PendingLink) -> Option<PendingLink>,
+    ) -> Result<(), CoreError> {
+        let mut state = self.lock_state()?;
+        let v = state.vault.as_ref().ok_or(SKIPPED_ERR)?;
+        let pending = v
+            .pending_link()
+            .filter(|p| p.token == token && awaits_answer(p))
+            .cloned()
+            .ok_or(SKIPPED_ERR)?;
+        let mut next = v.clone();
+        next.set_pending_link(settle(pending));
+        commit(&mut state, next)
+    }
+
     pub fn link_poll(&self, http: &dyn Http) -> Result<LinkPollDto, CoreError> {
         let (op, server, token, install_id, private_key) = {
-            let state = self.lock_state()?;
-            let pl = state.pending_link.as_ref().ok_or("no_pending_link")?;
+            let mut state = self.lock_state()?;
+            let v = state.vault.as_ref().ok_or("locked")?;
+            let pl = v.pending_link().ok_or("no_pending_link")?;
+            if !awaits_answer(pl) {
+                return Ok(link_poll_dto(pl));
+            }
+            if outlived_its_window(pl) {
+                let mut next = v.clone();
+                next.set_pending_link(None);
+                commit(&mut state, next)?;
+                return Err(LINK_EXPIRED_ERR.into());
+            }
             (
                 Operation::new(self, http, &state),
                 pl.server_url.clone(),
@@ -686,40 +759,32 @@ impl Core {
                 .map_err(|_| "link_transport_failed")?;
             body = serde_json::from_slice(&plain).map_err(|_| "link_transport_failed")?;
         }
-        let connected = body
-            .get("connected")
-            .and_then(|c| c.as_bool())
-            .unwrap_or(false);
+        let flag = |name: &str| body.get(name).and_then(|c| c.as_bool()).unwrap_or(false);
+        let text = |name: &str| body.get(name).and_then(|t| t.as_str()).map(String::from);
 
-        if connected {
-            let access_token = body
-                .get("access_token")
-                .and_then(|t| t.as_str())
-                .map(String::from);
-            let email = body.get("email").and_then(|t| t.as_str()).map(String::from);
-            let language = body
-                .get("language")
-                .and_then(|t| t.as_str())
-                .map(String::from);
-            let server_public_key = body
-                .get("transport_server_public_key")
-                .and_then(|t| t.as_str())
-                .map(String::from);
-
-            {
-                let mut state = op.current_state()?;
-                if let Some(pl) = state.pending_link.as_mut() {
-                    pl.access_token = access_token;
-                    pl.email = email.clone();
-                    pl.language = language.clone();
-                    pl.transport_server_public_key = server_public_key;
-                }
-            }
+        if let (true, Some(access_token)) = (flag("connected"), text("access_token")) {
+            let (email, language) = (text("email"), text("language"));
+            let server_public_key = text("transport_server_public_key");
+            let (answered_email, answered_language) = (email.clone(), language.clone());
+            self.settle_pending_link(&token, |pending| {
+                Some(PendingLink {
+                    access_token: Some(access_token),
+                    email: answered_email,
+                    language: answered_language,
+                    transport_server_public_key: server_public_key,
+                    ..pending
+                })
+            })?;
             return Ok(LinkPollDto {
                 connected: true,
                 email,
                 language,
             });
+        }
+
+        if flag("expired") {
+            self.settle_pending_link(&token, |_| None)?;
+            return Err(LINK_EXPIRED_ERR.into());
         }
 
         Ok(LinkPollDto {
@@ -768,7 +833,12 @@ impl Core {
     pub fn link_finalize(&self) -> Result<LinkStatusDto, CoreError> {
         {
             let mut state = self.lock_state()?;
-            let pl = state.pending_link.as_ref().ok_or("no_pending_link")?;
+            let pl = state
+                .vault
+                .as_ref()
+                .ok_or("locked")?
+                .pending_link()
+                .ok_or("no_pending_link")?;
             let at = pl.access_token.clone().ok_or("no_pending_link")?;
             let (server, email, language, private_key, public_key, server_public_key) = (
                 pl.server_url.clone(),
@@ -785,8 +855,8 @@ impl Core {
             if let Some(server_key) = server_public_key {
                 next.set_transport_server_public_key(server_key);
             }
+            next.set_pending_link(None);
             commit_then(&mut state, next, |state| {
-                state.pending_link = None;
                 state.needs_reauth = false;
                 state.bump_link_epoch();
             })?;
@@ -838,7 +908,9 @@ impl Core {
         }
         let out = self.sync_now_inner(http);
         let reachable = match &out {
-            Err(e) if e.code() == CANCELLED_ERR || e.code() == SKIPPED_ERR => None,
+            Err(e) if [CANCELLED_ERR, SKIPPED_ERR, LINK_IN_PROGRESS_ERR].contains(&e.code()) => {
+                None
+            }
             Ok(r) => Some(!r.offline),
             Err(_) => Some(true),
         };
@@ -1549,7 +1621,10 @@ impl Core {
     pub fn heartbeat_tick(&self, http: &dyn Http) -> bool {
         let due = match self.state.lock() {
             Ok(state) => {
-                state.vault.as_ref().is_some_and(|v| v.is_linked())
+                state
+                    .vault
+                    .as_ref()
+                    .is_some_and(|v| v.is_linked() && live_pending_link(v).is_none())
                     && now_unix().saturating_sub(state.last_server_contact)
                         >= HEARTBEAT_MIN_GAP_SECONDS
             }
@@ -1564,7 +1639,9 @@ impl Core {
         }
         let res = self.authed_api(http, "GET", ME_ROUTE, None, |_, _| {});
         let reachable = match &res {
-            Err(e) if e.code() == CANCELLED_ERR || e.code() == SKIPPED_ERR => None,
+            Err(e) if [CANCELLED_ERR, SKIPPED_ERR, LINK_IN_PROGRESS_ERR].contains(&e.code()) => {
+                None
+            }
             Err(e) => Some(e.code() != "network_error"),
             Ok(_) => Some(true),
         };
@@ -2357,8 +2434,14 @@ mod tests {
 
     #[test]
     fn a_link_that_cannot_start_says_why() {
-        let (_dir, core) = unlocked(ClientKind::Desktop);
         let never = FakeHttp::answering(|_| Ok(plain(200, "{}")));
+        let empty = tempfile::tempdir().unwrap();
+        let without_vault = Core::new(host_in(empty.path(), ClientKind::Desktop));
+        assert_eq!(
+            code(without_vault.link_start(&never, Some(SERVER.into()))),
+            "locked"
+        );
+        let (_dir, core) = unlocked(ClientKind::Desktop);
         assert_eq!(
             code(core.link_start(&never, Some("http://shesh.example.test".into()))),
             "server_url_insecure"
@@ -2627,19 +2710,32 @@ mod tests {
         assert!(!with_vault(&account.core, |v| v.server_denied()));
     }
 
-    fn link_again(core: &Core) {
+    fn approved_pending_link(access: &str) -> PendingLink {
         let device = generate_keypair();
-        core.lock_state().unwrap().pending_link = Some(PendingLink {
+        PendingLink {
             server_url: SERVER.to_string(),
             token: random_id(),
-            access_token: Some(random_id()),
-            email: Some("user@example.com".into()),
-            language: None,
+            started_at: now_unix() as i64,
             install_id: random_id(),
             transport_private_key: device.private_key,
             transport_public_key: device.public_key,
+            access_token: Some(access.to_string()),
+            email: Some("user@example.com".into()),
+            language: None,
             transport_server_public_key: Some(generate_keypair().public_key),
-        });
+        }
+    }
+
+    fn seed_pending_link(core: &Core, pending: PendingLink) {
+        core.edit(|v| {
+            v.set_pending_link(Some(pending));
+            Ok(((), true))
+        })
+        .unwrap();
+    }
+
+    fn link_again(core: &Core) {
+        seed_pending_link(core, approved_pending_link(&random_id()));
         core.link_finalize().unwrap();
     }
 
@@ -2786,6 +2882,26 @@ mod tests {
         assert_eq!(access_token(&account.core), fresh);
         relock(&account.core, &account.password);
         assert_eq!(access_token(&account.core), fresh);
+    }
+
+    #[test]
+    fn a_disconnect_during_a_pending_relink_forgets_the_pending_link() {
+        let account = linked(ClientKind::Desktop);
+        let token = random_id();
+        let start =
+            FakeHttp::answering(move |_| Ok(plain(200, &json!({ "token": token }).to_string())));
+        account
+            .core
+            .link_start(&start, Some(SERVER.into()))
+            .unwrap();
+        assert!(account.core.pending_link().unwrap().is_some());
+
+        let down = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        account.core.link_disconnect(&down).unwrap();
+
+        assert_eq!(account.core.pending_link().unwrap(), None);
+        relock(&account.core, &account.password);
+        assert_eq!(account.core.pending_link().unwrap(), None);
     }
 
     #[test]
@@ -2994,24 +3110,9 @@ mod tests {
     #[test]
     fn a_finalize_saved_before_the_directory_sync_failed_ends_the_pending_link() {
         let (_dir, core) = unlocked(ClientKind::Desktop);
-        let device = generate_keypair();
-        let server_keys = generate_keypair();
         let access = random_id();
-        {
-            let mut state = core.lock_state().unwrap();
-            state.needs_reauth = true;
-            state.pending_link = Some(PendingLink {
-                server_url: SERVER.to_string(),
-                token: random_id(),
-                access_token: Some(access.clone()),
-                email: Some("user@example.com".into()),
-                language: None,
-                install_id: random_id(),
-                transport_private_key: device.private_key,
-                transport_public_key: device.public_key,
-                transport_server_public_key: Some(server_keys.public_key),
-            });
-        }
+        seed_pending_link(&core, approved_pending_link(&access));
+        core.lock_state().unwrap().needs_reauth = true;
 
         save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
         assert_eq!(code(core.link_finalize()), "io_error");
@@ -3691,5 +3792,350 @@ mod tests {
             ),
             ["credentials_kept", "credentials_removed", "folders_removed"]
         );
+    }
+
+    fn start_link(core: &Core, token: &str) {
+        let token = token.to_string();
+        let start =
+            FakeHttp::answering(move |_| Ok(plain(200, &json!({ "token": token }).to_string())));
+        core.link_start(&start, Some(SERVER.into())).unwrap();
+    }
+
+    fn pending_wire(core: &Core, kind: ClientKind) -> Wire {
+        Wire {
+            kind,
+            server_private: generate_keypair().private_key,
+            device_public: with_vault(core, |v| {
+                v.pending_link().unwrap().transport_public_key.clone()
+            }),
+            install_id: core.install_state().unwrap().install_id,
+        }
+    }
+
+    fn approval(access: &str) -> Value {
+        json!({
+            "connected": true,
+            "access_token": access,
+            "email": "user@example.com",
+            "language": "he",
+            "transport_server_public_key": generate_keypair().public_key,
+        })
+    }
+
+    fn age_pending_link(core: &Core, seconds: i64) {
+        core.edit(|v| {
+            let mut pending = v.pending_link().unwrap().clone();
+            pending.started_at = now_unix() as i64 - seconds;
+            v.set_pending_link(Some(pending));
+            Ok(((), true))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_pending_link_survives_a_restart_and_finishes_there() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let dir = tempfile::tempdir().unwrap();
+            let password = random_id();
+            let reopen = || {
+                let core = Core::new(host_in(dir.path(), kind));
+                core.vault_unlock(password.clone()).unwrap();
+                core
+            };
+            let first = Core::new(host_in(dir.path(), kind));
+            first.vault_create(password.clone()).unwrap();
+            let token = random_id();
+            start_link(&first, &token);
+            drop(first);
+
+            let core = Core::new(host_in(dir.path(), kind));
+            assert_eq!(code(core.pending_link()), "locked");
+            core.vault_unlock(password.clone()).unwrap();
+            let pending = core.pending_link().unwrap().unwrap();
+            assert_eq!(pending.server_url, SERVER);
+            assert_eq!(pending.connect_url, kind.approval_url(SERVER, &token));
+            assert!((now_unix() as i64 - pending.started_at) < 60);
+            let access = random_id();
+            let wire = pending_wire(&core, kind);
+            let answer = approval(&access);
+            let http = FakeHttp::answering(move |req| Ok(wire.sealed(req, 200, &answer)));
+            assert!(core.link_poll(&http).unwrap().connected);
+            drop(core);
+
+            let core = reopen();
+            let consumed =
+                FakeHttp::answering(|_| Ok(plain(200, r#"{"connected":false,"expired":true}"#)));
+            assert!(core.link_poll(&consumed).unwrap().connected);
+            assert!(consumed.sent().is_empty());
+            let status = core.link_finalize().unwrap();
+            assert!(status.linked);
+            assert_eq!(access_token(&core), access);
+            assert_eq!(core.pending_link().unwrap(), None);
+            assert!(reopen().link_status().unwrap().linked);
+        }
+    }
+
+    #[test]
+    fn account_operations_wait_while_a_link_is_pending_and_resume_after_a_cancel() {
+        let account = linked(ClientKind::Desktop);
+        let offline = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        assert!(account.core.sync_now(&offline, false).unwrap().offline);
+        let before = account.core.link_status().unwrap();
+        start_link(&account.core, &random_id());
+        account.core.lock_state().unwrap().last_server_contact = 0;
+        let phone = random_id();
+        let http = FakeHttp::answering(|_| Ok(plain(200, "{}")));
+
+        assert_eq!(
+            code(account.core.sync_now(&http, true)),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert_eq!(code(account.core.account_info(&http)), LINK_IN_PROGRESS_ERR);
+        assert_eq!(code(account.core.phones_list(&http)), LINK_IN_PROGRESS_ERR);
+        assert_eq!(
+            code(
+                account
+                    .core
+                    .phone_update_pin(&http, phone.clone(), random_id(), random_id())
+            ),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert_eq!(
+            code(
+                account
+                    .core
+                    .phone_reveal_pin(&http, phone.clone(), random_id())
+            ),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert_eq!(
+            code(account.core.phone_set_credentials(&http, phone, None)),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert!(!account.core.heartbeat_tick(&http));
+
+        assert!(http.sent().is_empty());
+        let after = account.core.link_status().unwrap();
+        assert!(after.linked && after.offline);
+        assert_eq!(after.next_retry_at, before.next_retry_at);
+
+        account.core.link_cancel().unwrap();
+        assert_eq!(account.core.pending_link().unwrap(), None);
+        let wire = account.wire.clone();
+        let answered = FakeHttp::answering(move |req| Ok(wire.sealed(req, 200, &json!({}))));
+        account.core.account_info(&answered).unwrap();
+        account.core.lock_state().unwrap().last_server_contact = 0;
+        assert!(account.core.heartbeat_tick(&answered));
+        assert_eq!(answered.sent().len(), 2);
+    }
+
+    #[test]
+    fn a_pending_link_without_an_answer_lapses_after_its_window() {
+        let account = linked(ClientKind::Desktop);
+        let wire = account.wire.clone();
+        let answered = FakeHttp::answering(move |req| Ok(wire.sealed(req, 200, &json!({}))));
+        start_link(&account.core, &random_id());
+
+        age_pending_link(&account.core, PENDING_LINK_WINDOW_SECONDS - 1);
+        assert!(account.core.pending_link().unwrap().is_some());
+        assert_eq!(
+            code(account.core.account_info(&answered)),
+            LINK_IN_PROGRESS_ERR
+        );
+
+        age_pending_link(&account.core, PENDING_LINK_WINDOW_SECONDS);
+        assert_eq!(account.core.pending_link().unwrap(), None);
+        account.core.account_info(&answered).unwrap();
+        assert_eq!(answered.sent().len(), 1);
+        let never = FakeHttp::answering(|_| Ok(plain(200, "{}")));
+        assert_eq!(code(account.core.link_poll(&never)), LINK_EXPIRED_ERR);
+        assert_eq!(code(account.core.link_poll(&never)), "no_pending_link");
+        assert!(never.sent().is_empty());
+
+        let access = random_id();
+        let mut approved = approved_pending_link(&access);
+        approved.started_at -= 10 * PENDING_LINK_WINDOW_SECONDS;
+        seed_pending_link(&account.core, approved);
+        assert!(account.core.pending_link().unwrap().is_some());
+        account.core.link_finalize().unwrap();
+        assert_eq!(access_token(&account.core), access);
+    }
+
+    #[test]
+    fn only_a_definite_check_answer_ends_a_pending_link() {
+        for (answer, ends) in [
+            (r#"{"connected":false,"expired":true}"#, true),
+            (r#"{"connected":false,"expired":false}"#, false),
+            (r#"{"connected":false}"#, false),
+            (r#"{"connected":true}"#, false),
+        ] {
+            let (_dir, core) = unlocked(ClientKind::Desktop);
+            start_link(&core, &random_id());
+            let http = FakeHttp::answering(move |_| Ok(plain(200, answer)));
+
+            let polled = core.link_poll(&http);
+
+            if ends {
+                assert_eq!(code(polled), LINK_EXPIRED_ERR);
+                assert_eq!(core.pending_link().unwrap(), None);
+                assert_eq!(code(core.account_info(&http)), "not_linked");
+            } else {
+                assert!(!polled.unwrap().connected);
+                assert!(core.pending_link().unwrap().is_some());
+                assert_eq!(code(core.account_info(&http)), LINK_IN_PROGRESS_ERR);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancel_voids_the_link_start_and_the_poll_it_overlaps() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        let token = random_id();
+        let canceller = Arc::clone(&core);
+        let start = FakeHttp::answering(move |_| {
+            canceller.link_cancel().unwrap();
+            Ok(plain(200, &json!({ "token": token }).to_string()))
+        });
+        assert_eq!(
+            code(core.link_start(&start, Some(SERVER.into()))),
+            "operation_skipped"
+        );
+        assert_eq!(core.pending_link().unwrap(), None);
+
+        start_link(&core, &random_id());
+        let wire = pending_wire(&core, ClientKind::Desktop);
+        let answer = approval(&random_id());
+        let canceller = Arc::clone(&core);
+        let http = FakeHttp::answering(move |req| {
+            canceller.link_cancel().unwrap();
+            Ok(wire.sealed(req, 200, &answer))
+        });
+
+        assert_eq!(code(core.link_poll(&http)), "operation_skipped");
+
+        assert_eq!(core.pending_link().unwrap(), None);
+        assert_eq!(code(core.link_finalize()), "no_pending_link");
+        assert!(!core.link_status().unwrap().linked);
+    }
+
+    #[test]
+    fn a_poll_answer_for_another_link_token_applies_nothing() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        start_link(&core, &random_id());
+        let wire = pending_wire(&core, ClientKind::Desktop);
+        let answer = approval(&random_id());
+        let newer = random_id();
+        let restarter = Arc::clone(&core);
+        let restart_token = newer.clone();
+        let http = FakeHttp::answering(move |req| {
+            start_link(&restarter, &restart_token);
+            Ok(wire.sealed(req, 200, &answer))
+        });
+
+        assert_eq!(code(core.link_poll(&http)), "operation_skipped");
+
+        assert_eq!(
+            core.pending_link().unwrap().unwrap().connect_url,
+            ClientKind::Desktop.approval_url(SERVER, &newer)
+        );
+        assert_eq!(code(core.link_finalize()), "no_pending_link");
+        assert!(!core.link_status().unwrap().linked);
+    }
+
+    #[test]
+    fn a_late_expired_answer_keeps_an_approval_already_saved() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        start_link(&core, &random_id());
+        let access = random_id();
+        let approver = Arc::clone(&core);
+        let saved_access = access.clone();
+        let http = FakeHttp::answering(move |_| {
+            approver
+                .edit(|v| {
+                    let mut pending = v.pending_link().unwrap().clone();
+                    pending.access_token = Some(saved_access.clone());
+                    v.set_pending_link(Some(pending));
+                    Ok(((), true))
+                })
+                .unwrap();
+            Ok(plain(200, r#"{"connected":false,"expired":true}"#))
+        });
+
+        assert_eq!(code(core.link_poll(&http)), "operation_skipped");
+
+        assert!(core.link_finalize().unwrap().linked);
+        assert_eq!(access_token(&core), access);
+    }
+
+    #[test]
+    fn a_link_start_whose_save_failed_returns_no_approval_url() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        let token = random_id();
+        let http = FakeHttp::answering(move |_| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            Ok(plain(200, &json!({ "token": token }).to_string()))
+        });
+
+        assert_eq!(
+            code(core.link_start(&http, Some(SERVER.into()))),
+            "io_error"
+        );
+
+        assert_eq!(core.pending_link().unwrap(), None);
+        assert_eq!(code(core.account_info(&http)), "not_linked");
+    }
+
+    #[test]
+    fn a_replaced_device_key_asks_for_a_relink_without_refreshing_or_wiping() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            add_local(&account.core, "Local");
+            account
+                .core
+                .edit(|v| {
+                    v.add_credential(credential("Synced", Some(random_id()), false));
+                    Ok(((), true))
+                })
+                .unwrap();
+            let stale = json!({ "detail": kind.replaced_key_code() }).to_string();
+            let unlinked = json!({ "detail": kind.unlinked_code() }).to_string();
+            let refresh_unlinks = unlinked.clone();
+            let http = FakeHttp::answering(move |req| {
+                if path_of(req) == kind.link_refresh_route() {
+                    return Ok(plain(401, &refresh_unlinks));
+                }
+                Ok(plain(401, &stale))
+            });
+
+            assert_eq!(
+                account.core.sync_now(&http, false).unwrap().errors,
+                ["reauth_required"]
+            );
+            assert!(needs_reauth(&account.core));
+            account.core.lock_state().unwrap().needs_reauth = false;
+            assert_eq!(code(account.core.account_info(&http)), "reauth_required");
+            assert!(needs_reauth(&account.core));
+            assert_eq!(code(account.core.phones_list(&http)), "reauth_required");
+
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                vec![
+                    format!("GET {}", kind.sync_route()),
+                    format!("GET {ME_ROUTE}"),
+                    format!("GET {PHONES_ROUTE}"),
+                ]
+            );
+            assert!(account.core.link_status().unwrap().linked);
+            assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+            assert_eq!(labels(&account.core), ["Local", "Synced"]);
+
+            let gone = FakeHttp::answering(move |_| Ok(plain(401, &unlinked)));
+            assert_eq!(
+                code(account.core.sync_now(&gone, true)),
+                kind.unlinked_code()
+            );
+            assert!(!account.core.link_status().unwrap().linked);
+            assert_eq!(labels(&account.core), ["Local"]);
+        }
     }
 }

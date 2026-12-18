@@ -211,6 +211,26 @@ pub struct Meta {
     pub transport_server_public_key: Option<String>,
     #[serde(default)]
     pub server_denied: bool,
+    #[serde(default)]
+    pub pending_link: Option<PendingLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingLink {
+    pub server_url: String,
+    pub token: String,
+    pub started_at: i64,
+    pub install_id: String,
+    pub transport_private_key: String,
+    pub transport_public_key: String,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub transport_server_public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -589,6 +609,7 @@ impl Vault {
                 transport_public_key: None,
                 transport_server_public_key: None,
                 server_denied: false,
+                pending_link: None,
             },
         };
 
@@ -1104,6 +1125,15 @@ impl Vault {
 
     pub fn set_transport_server_public_key(&mut self, key: String) {
         self.data.meta.transport_server_public_key = Some(key);
+        self.touch(now_unix());
+    }
+
+    pub fn pending_link(&self) -> Option<&PendingLink> {
+        self.data.meta.pending_link.as_ref()
+    }
+
+    pub fn set_pending_link(&mut self, pending: Option<PendingLink>) {
+        self.data.meta.pending_link = pending;
         self.touch(now_unix());
     }
 

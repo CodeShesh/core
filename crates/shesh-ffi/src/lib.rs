@@ -3,7 +3,7 @@ use std::sync::Arc;
 use shesh_core::dto::{
     AccountUnlinkedDto, AutolockDto, CodeDto, ConfigDto, CredentialInput, CredentialPatch, DataDto,
     ExportDto, ImportItemDto, ImportResultDto, LinkDisconnectedDto, LinkPollDto, LinkStartDto,
-    LinkStatusDto, OtpauthFieldsDto, PolicyStatusDto, StatusDto, SyncReport,
+    LinkStatusDto, OtpauthFieldsDto, PendingLinkDto, PolicyStatusDto, StatusDto, SyncReport,
 };
 use shesh_core::install::InstallState;
 use shesh_core::{CoreError, HostConfig, Http, Reauth};
@@ -191,6 +191,14 @@ impl Core {
 
     pub fn link_poll(&self, http: Arc<dyn Http>) -> Result<LinkPollDto, CoreError> {
         self.0.link_poll(http.as_ref())
+    }
+
+    pub fn pending_link(&self) -> Result<Option<PendingLinkDto>, CoreError> {
+        self.0.pending_link()
+    }
+
+    pub fn link_cancel(&self) -> Result<(), CoreError> {
+        self.0.link_cancel()
     }
 
     pub fn link_finalize(&self) -> Result<LinkStatusDto, CoreError> {
