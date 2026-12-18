@@ -1,0 +1,31 @@
+[package]
+name = "shesh-ffi"
+version = "0.1.0"
+description = "Kotlin bindings for the Code Shesh core, generated with UniFFI"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+name = "shesh_ffi"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+# Builds the uniffi-bindgen binary that generates the Kotlin bindings.
+cli = ["uniffi/cli"]
+# Exports `probe_panic`, which panics on purpose, so an app's debug build can
+# show that a panic reaches it as an error. Never enabled in a release.
+panic-probe = []
+
+[dependencies]
+shesh-core = { path = "../shesh-core", version = "0.1.0", features = ["ffi"] }
+uniffi = "0.33.0"
+
+[dev-dependencies]
+rand = "0.8"
+tempfile = "3"

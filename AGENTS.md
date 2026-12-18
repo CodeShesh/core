@@ -10,7 +10,7 @@ The server and the website live in other repositories. This repository is public
 
 Product boundary: Code Shesh is a two-factor authentication hub. It is not a password manager and does not become one.
 
-Layout: `crates/shesh-core/` is the library. `crates/shesh-core/examples/aegis_crosscheck.rs` is a small program that `tests-js/run.js` drives to check the Rust Aegis import and export against the website's parsers. `tests-js/` holds those parsers (`site-parsers.js`), the import fixtures and their snapshot (`expected-site.json`).
+Layout: `crates/shesh-core/` is the library. `crates/shesh-ffi/` exports it to Kotlin for the Android app with UniFFI: a thin `Core` object that delegates each method to `shesh_core::Core`, and the `uniffi-bindgen` binary that generates the Kotlin bindings. The core's `ffi` feature adds the UniFFI derives to its public types; only `shesh-ffi` enables it, and the desktop app never does. `crates/shesh-core/examples/aegis_crosscheck.rs` is a small program that `tests-js/run.js` drives to check the Rust Aegis import and export against the website's parsers. `tests-js/` holds those parsers (`site-parsers.js`), the import fixtures and their snapshot (`expected-site.json`).
 
 ## Running things
 
@@ -24,9 +24,21 @@ node tests-js/run.js
 cargo deny --locked check
 ```
 
+The Android libraries and the Kotlin bindings, on Linux with the Android NDK installed and `ANDROID_NDK_HOME` set (CI uses NDK r29 and `cargo-ndk` 4.1.2):
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install --locked cargo-ndk --version 4.1.2
+cargo ndk -t arm64-v8a -t x86_64 build --release --locked --lib -p shesh-ffi
+cargo build --locked -p shesh-ffi
+cargo run --locked -p shesh-ffi --features cli --bin uniffi-bindgen -- generate target/debug/libshesh_ffi.so --language kotlin --out-dir <dir>
+```
+
+Library-mode generation reads the unstripped host library, and writes one Kotlin package per crate (`uniffi.shesh_core` and `uniffi.shesh_ffi`). The `panic-probe` feature of `shesh-ffi` adds `probe_panic`, which panics on purpose so that an app's debug build can show a panic arriving as an error. Never enable it in a release. To generate its bindings, build with `--features panic-probe` and copy the library aside first, because `cargo run` rebuilds `target/debug/libshesh_ffi.so` without that feature.
+
 `node tests-js/run.js` builds and runs the `aegis_crosscheck` example, so it needs the Rust toolchain too. `node tests-js/run.js --update` rewrites `expected-site.json` from the fixtures; review the diff before you commit it.
 
-CI (`.github/workflows/ci.yml`) runs clippy and the tests on Linux and Windows, and the format check, `run.js` and `cargo deny` on Linux only. `.github/workflows/gitleaks.yml` scans the whole history with gitleaks.
+CI (`.github/workflows/ci.yml`) runs clippy and the tests on Linux and Windows, clippy on `shesh-core` alone so that the build without the `ffi` feature is checked too, and the format check, `run.js` and `cargo deny` on Linux only. Its `android` job builds `shesh-ffi` for both Android targets, generates the Kotlin bindings with and without `panic-probe`, and fails when `Core` or `Http` is missing from them or the default bindings expose the probe. `.github/workflows/gitleaks.yml` scans the whole history with gitleaks.
 
 ## Hard rules
 
@@ -55,5 +67,5 @@ Breaking one is a defect.
 
 - `tests-js/site-parsers.js` mirrors the website's import parsers. `tests-js/run.js` runs them over `tests-js/fixtures/` against `tests-js/expected-site.json`, and `rust_parsers_match_the_website_on_every_fixture` in `portable.rs` checks the Rust parsers against the same snapshot. Change both sides together.
 - The Aegis entry UUID literal is pinned in both `run.js` and `portable.rs`.
-- `deny.toml` lists the licences allowed. When a dependency change alters the crates in `Cargo.lock`, refresh the table in `THIRD_PARTY_NOTICES.md`: run `cargo metadata --format-version 1 --locked`, take every package with a `source`, and count its `license` field.
+- `deny.toml` lists the licences allowed. When a dependency change alters the crates in `Cargo.lock`, refresh the table in `THIRD_PARTY_NOTICES.md`: run `cargo metadata --format-version 1 --locked --all-features`, take every package with a `source`, and count its `license` field.
 - `rust-toolchain.toml` names the Rust release CI builds with. Move it deliberately, after seven days.

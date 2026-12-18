@@ -2,6 +2,7 @@ use thiserror::Error;
 
 use crate::vault::VaultError;
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Error))]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CoreError {
     #[error("{code}")]

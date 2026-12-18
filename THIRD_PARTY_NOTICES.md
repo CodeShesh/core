@@ -8,24 +8,27 @@ The import code and its test files name other authenticator apps (Aegis, 2FAS, a
 
 ## Rust crates
 
-`Cargo.lock` holds 137 crates from crates.io, the test-only ones included. Each crate keeps its own licence; the licence texts ship with each crate's source on crates.io.
+`Cargo.lock` holds 192 crates from crates.io, the test-only and build-tool ones included. Each crate keeps its own licence; the licence texts ship with each crate's source on crates.io.
 
 Licences, as each crate declares them:
 
 | Crates | Licence expression |
 | ---: | --- |
-| 73 | `MIT OR Apache-2.0` |
-| 29 | `Apache-2.0 OR MIT` |
-| 7 | `MIT/Apache-2.0` |
-| 6 | `MIT` |
+| 100 | `MIT OR Apache-2.0` |
+| 31 | `Apache-2.0 OR MIT` |
+| 17 | `MIT` |
+| 9 | `MIT/Apache-2.0` |
+| 9 | `MPL-2.0` |
+| 4 | `Unlicense OR MIT` |
 | 3 | `BSD-3-Clause` |
 | 3 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
-| 2 | `Unlicense OR MIT` |
 | 2 | `BSD-3-Clause OR Apache-2.0` |
 | 2 | `BSD-2-Clause OR Apache-2.0 OR MIT` |
 | 2 | `MIT OR Apache-2.0 OR Zlib` |
 | 1 | `0BSD OR MIT OR Apache-2.0` |
 | 1 | `Zlib OR Apache-2.0 OR MIT` |
+| 1 | `Apache-2.0` |
+| 1 | `Apache-2.0 WITH LLVM-exception` |
 | 1 | `MIT OR Apache-2.0 OR BSD-1-Clause` |
 | 1 | `Zlib` |
 | 1 | `MIT OR Zlib OR Apache-2.0` |

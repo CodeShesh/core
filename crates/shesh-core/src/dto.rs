@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::vault::Credential;
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusDto {
     pub exists: bool,
@@ -9,6 +10,7 @@ pub struct StatusDto {
     pub data_dir: String,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CredentialDto {
     pub id: String,
@@ -44,6 +46,7 @@ impl CredentialDto {
     }
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FolderDto {
     pub id: String,
@@ -51,12 +54,14 @@ pub struct FolderDto {
     pub position: i32,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CollectionDto {
     pub id: String,
     pub name: String,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DataDto {
     pub credentials: Vec<CredentialDto>,
@@ -65,6 +70,7 @@ pub struct DataDto {
     pub organization_name: Option<String>,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodeDto {
     pub id: String,
@@ -74,6 +80,7 @@ pub struct CodeDto {
     pub period: u64,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct CredentialInput {
     pub label: String,
@@ -92,6 +99,7 @@ pub struct CredentialInput {
     pub logo: Option<String>,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct CredentialPatch {
     #[serde(default)]
@@ -112,6 +120,7 @@ pub struct CredentialPatch {
     pub logo: Option<String>,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportItemDto {
     pub label: String,
@@ -143,6 +152,7 @@ impl From<crate::portable::ImportItem> for ImportItemDto {
     }
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportResultDto {
     pub imported: u32,
@@ -152,12 +162,14 @@ pub struct ImportResultDto {
     pub limit_max: Option<i64>,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExportDto {
     pub content: Vec<u8>,
     pub count: u32,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PolicyStatusDto {
     pub locked: bool,
@@ -179,12 +191,14 @@ pub struct PolicyStatusDto {
     pub current_version: String,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AutolockDto {
     pub minutes: i64,
     pub ceiling: Option<i64>,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OtpauthFieldsDto {
     pub label: String,
@@ -195,6 +209,7 @@ pub struct OtpauthFieldsDto {
     pub period: u64,
 }
 
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigDto {
     #[serde(default)]
