@@ -1,0 +1,60 @@
+[package]
+name = "shesh-core"
+version = "0.1.0"
+description = "The shared engine of the Code Shesh apps: encrypted vault, one-time codes, import and export, signed organization policy and account sync"
+edition = "2021"
+# The highest rust-version among the locked dependencies (uuid 1.29).
+rust-version = "1.89"
+publish = false
+
+[lib]
+name = "shesh_core"
+
+[dependencies]
+# --- crypto / vault ---
+argon2 = "0.6"
+aes-gcm = "0.11"
+# scrypt is the KDF the Aegis Authenticator encrypted vault format specifies for
+# a password slot (N=32768, r=8, p=1), and nothing already in the tree computes
+# it: Argon2id is the vault's own KDF and is not interchangeable here, because
+# the file has to be readable by Aegis, 2FAS and Ente. `default-features = false`
+# drops the PHC-string helpers; only the raw `scrypt::scrypt` function is used.
+scrypt = { version = "0.12", default-features = false }
+zeroize = "1"
+rand = "0.8"
+# --- encrypted sync transport (see src/transport.rs) ---
+# P-256 ECDH + HKDF-SHA256, matching the server's `p256-hkdf-sha256-aes256gcm`
+# envelope (the same suite the browser extension speaks through WebCrypto).
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "std"] }
+hkdf = "0.13"
+# --- encoding / serialization ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+data-encoding = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+# --- TOTP ---
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+# --- errors ---
+thiserror = "2"
+# --- signed organization policy (see src/policy.rs) ---
+# Raw Ed25519, not minisign: the same signed blob must also be verified by the
+# browser extension in plain JavaScript, where minisign's envelope and BLAKE2b
+# prehash are unavailable. One blob format for both clients beats two.
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
+# --- QR decode ---
+# Trim `image` to the raster formats a user might feed as a QR screenshot/photo;
+# the heavy AVIF/HDR codecs are not needed and bloat the build.
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "bmp",
+    "gif",
+] }
+rqrr = "0.11"
+
+[dev-dependencies]
+qrcode = "0.15.0"
+tempfile = "3"

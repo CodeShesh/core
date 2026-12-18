@@ -1,0 +1,3 @@
+otpauth://totp/Acme?secret=GEZDGNBVGY3TQOJQ
+otpauth://totp/Dropbox:me@example.com?secret=MFRGGZDFMZTWQ2LK&issuer=Dropbox
+otpauth://totp/octocat@example.com?secret=JBSWY3DPEHPK3PXP

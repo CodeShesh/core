@@ -1,0 +1,38 @@
+[
+  {
+    "label": "GitHub (octocat)",
+    "secret_base32": "JBSWY3DPEHPK3PXP",
+    "logo": "github",
+    "issuer": "Shesh",
+    "algorithm": "SHA1",
+    "digits": 6,
+    "period": 30
+  },
+  {
+    "label": "Amazon",
+    "secret_base32": "NBSWY3DPEB3W64TM",
+    "logo": null,
+    "issuer": "Shesh",
+    "algorithm": "SHA1",
+    "digits": 6,
+    "period": 30
+  },
+  {
+    "label": "Acme, Inc",
+    "secret_base32": "GEZDGNBVGY3TQOJQ",
+    "logo": "",
+    "issuer": "Shesh",
+    "algorithm": "SHA1",
+    "digits": 6,
+    "period": 30
+  },
+  {
+    "label": "Bank",
+    "secret_base32": "ONXW2ZJAMRXXO2LT",
+    "logo": null,
+    "issuer": "Shesh",
+    "algorithm": "SHA256",
+    "digits": 8,
+    "period": 60
+  }
+]

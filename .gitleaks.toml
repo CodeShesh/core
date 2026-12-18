@@ -1,0 +1,17 @@
+# gitleaks reads this file from the repository root. It keeps the default
+# rules. Tests make their passwords and keys at run time, so no key vector or
+# encrypted fixture is allowlisted. A path entry, if one is ever needed, names
+# one exact file; never add a folder.
+
+[extend]
+useDefault = true
+
+# The TOTP seeds of the import fixtures, wherever tests repeat them. Only these
+# exact values are allowed. They are published example inputs that protect no
+# account, and decode to "hello worl", "1234567890", "TestSecret" and
+# "test123456".
+[[allowlists]]
+description = "Fixture TOTP seeds"
+regexes = [
+  '''^(NBSWY3DPEB3W64TM|GEZDGNBVGY3TQOJQ|KRSXG5CTMVRXEZLU|ORSXG5BRGIZTINJW)$''',
+]

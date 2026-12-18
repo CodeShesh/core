@@ -1,0 +1,28 @@
+# Version updates wait 7 days after a release (cooldown), so a version that is
+# pulled or compromised in its first week never reaches a pull request.
+# Security updates ignore the cooldown: merge one only when the new version
+# has been public for 7 days (AGENTS.md).
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+    groups:
+      actions-minor-and-patch:
+        update-types: ["minor", "patch"]

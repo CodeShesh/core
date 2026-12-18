@@ -1,0 +1,11 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Local vault files a test or a manual run may leave behind
+*.vault
+*.vault.tmp
+*.vault.bak
+
+# Node
+node_modules/

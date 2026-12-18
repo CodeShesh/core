@@ -1,0 +1,5 @@
+label,account,secret_base32,algorithm,digits,period,logo
+GitHub,octocat,JBSWY3DPEHPK3PXP,SHA1,6,30,
+Amazon,,NBSWY3DPEB3W64TM,SHA1,6,30,
+"Acme, Inc",ops@acme.example,GEZDGNBVGY3TQOJQ,SHA1,6,30,
+Bank,,ONXW2ZJAMRXXO2LT,SHA256,8,60,

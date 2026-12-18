@@ -1,0 +1,4 @@
+otpauth://totp/GitHub%20%28octocat%29?secret=JBSWY3DPEHPK3PXP&issuer=Shesh&algorithm=SHA1&digits=6&period=30
+otpauth://totp/Amazon?secret=NBSWY3DPEB3W64TM&issuer=Shesh&algorithm=SHA1&digits=6&period=30
+otpauth://totp/Acme%2C%20Inc?secret=GEZDGNBVGY3TQOJQ&issuer=Shesh&algorithm=SHA1&digits=6&period=30
+otpauth://totp/Bank?secret=ONXW2ZJAMRXXO2LT&issuer=Shesh&algorithm=SHA256&digits=8&period=60

@@ -1,0 +1,27 @@
+{
+  "deviceName": "iPhone",
+  "version": 3,
+  "accounts": [
+    {
+      "accountID": "1",
+      "issuerName": "GitHub",
+      "originalIssuer": "GitHub",
+      "userName": "octocat",
+      "originalUserName": "octocat",
+      "secret": "JBSWY3DPEHPK3PXP",
+      "algorithm": "SHA1",
+      "digits": 6,
+      "timeStep": 30
+    },
+    {
+      "accountID": "2",
+      "issuerName": "",
+      "originalIssuer": "Amazon",
+      "userName": "shopper@example.com",
+      "secret": "NBSWY3DPEB3W64TM",
+      "algorithm": "SHA1",
+      "digits": 6,
+      "timeStep": 30
+    }
+  ]
+}

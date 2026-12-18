@@ -1,0 +1,17 @@
+[workspace]
+members = ["crates/shesh-core"]
+resolver = "2"
+
+# scrypt is meant to be expensive, and an unoptimized scrypt is expensive enough
+# to be felt: one derivation at the Aegis parameters takes about three seconds in
+# a debug build against a fraction of that optimized, and `cargo test` derives a
+# key several times. Only the KDF's own crates are raised, so the crate under
+# test is still built (and debuggable) at the usual dev settings.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
