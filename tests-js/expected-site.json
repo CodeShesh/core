@@ -1,0 +1,460 @@
+{
+  "aegis.json": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Google",
+      "account": "user@example.com",
+      "secret_base32": "KRSXG5CTMVRXEZLU",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme Corp",
+      "account": null,
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "2fas.json": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Dropbox",
+      "account": "me@example.com",
+      "secret_base32": "MFRGGZDFMZTWQ2LK",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "lastpass.json": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Amazon",
+      "account": "shopper@example.com",
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "andotp.json": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Slack",
+      "account": "team@example.com",
+      "secret_base32": "ORSXG5BRGIZTINJW",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "raivo.json": [
+    {
+      "label": "Amazon",
+      "account": "shopper@example.com",
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Fastmail",
+      "account": "me@example.com",
+      "secret_base32": "MFRGGZDFMZTWQ2LK",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "bitwarden.csv": [
+    {
+      "label": "GitHub",
+      "account": null,
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Google",
+      "account": "me@example.com",
+      "secret_base32": "KRSXG5CTMVRXEZLU",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme, Inc",
+      "account": null,
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "ente.txt": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [
+        "Work",
+        "Dev"
+      ],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Amazon",
+      "account": "shopper@example.com",
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [
+        "Shopping"
+      ],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Fastmail",
+      "account": "me@example.com",
+      "secret_base32": "MFRGGZDFMZTWQ2LK",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "google-migration.txt": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Google",
+      "account": "user@example.com",
+      "secret_base32": "KRSXG5CTMVRXEZLU",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme Corp",
+      "account": null,
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "plain.txt": [
+    {
+      "label": "Acme",
+      "account": null,
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Dropbox",
+      "account": "me@example.com",
+      "secret_base32": "MFRGGZDFMZTWQ2LK",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "octocat",
+      "account": "octocat@example.com",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    }
+  ],
+  "shesh-site-export.json": [
+    {
+      "label": "GitHub (octocat)",
+      "account": null,
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Amazon",
+      "account": null,
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme, Inc",
+      "account": null,
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Bank",
+      "account": null,
+      "secret_base32": "ONXW2ZJAMRXXO2LT",
+      "tags": [],
+      "algorithm": "SHA256",
+      "digits": 8,
+      "period": 60
+    }
+  ],
+  "shesh-site-export.csv": [
+    {
+      "label": "GitHub (octocat)",
+      "account": null,
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Amazon",
+      "account": null,
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme, Inc",
+      "account": null,
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Bank",
+      "account": null,
+      "secret_base32": "ONXW2ZJAMRXXO2LT",
+      "tags": [],
+      "algorithm": "SHA256",
+      "digits": 8,
+      "period": 60
+    }
+  ],
+  "shesh-site-export.txt": [
+    {
+      "label": "GitHub (octocat)",
+      "account": null,
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Amazon",
+      "account": null,
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme, Inc",
+      "account": null,
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Bank",
+      "account": null,
+      "secret_base32": "ONXW2ZJAMRXXO2LT",
+      "tags": [],
+      "algorithm": "SHA256",
+      "digits": 8,
+      "period": 60
+    }
+  ],
+  "shesh-app-export.json": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Amazon",
+      "account": null,
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme, Inc",
+      "account": "ops@acme.example",
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Bank",
+      "account": null,
+      "secret_base32": "ONXW2ZJAMRXXO2LT",
+      "tags": [],
+      "algorithm": "SHA256",
+      "digits": 8,
+      "period": 60
+    }
+  ],
+  "shesh-app-export.csv": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Amazon",
+      "account": null,
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme, Inc",
+      "account": "ops@acme.example",
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Bank",
+      "account": null,
+      "secret_base32": "ONXW2ZJAMRXXO2LT",
+      "tags": [],
+      "algorithm": "SHA256",
+      "digits": 8,
+      "period": 60
+    }
+  ],
+  "shesh-app-export.txt": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Amazon",
+      "account": null,
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Acme, Inc",
+      "account": "ops@acme.example",
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "tags": [],
+      "algorithm": null,
+      "digits": null,
+      "period": null
+    },
+    {
+      "label": "Bank",
+      "account": null,
+      "secret_base32": "ONXW2ZJAMRXXO2LT",
+      "tags": [],
+      "algorithm": "SHA256",
+      "digits": 8,
+      "period": 60
+    }
+  ]
+}

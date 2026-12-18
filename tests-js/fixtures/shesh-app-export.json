@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "app": "code-shesh-desktop",
+  "credentials": [
+    {
+      "label": "GitHub",
+      "account": "octocat",
+      "secret_base32": "JBSWY3DPEHPK3PXP",
+      "algorithm": "SHA1",
+      "digits": 6,
+      "period": 30
+    },
+    {
+      "label": "Amazon",
+      "secret_base32": "NBSWY3DPEB3W64TM",
+      "algorithm": "SHA1",
+      "digits": 6,
+      "period": 30
+    },
+    {
+      "label": "Acme, Inc",
+      "account": "ops@acme.example",
+      "secret_base32": "GEZDGNBVGY3TQOJQ",
+      "algorithm": "SHA1",
+      "digits": 6,
+      "period": 30
+    },
+    {
+      "label": "Bank",
+      "secret_base32": "ONXW2ZJAMRXXO2LT",
+      "algorithm": "SHA256",
+      "digits": 8,
+      "period": 60
+    }
+  ]
+}

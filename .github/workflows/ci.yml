@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Nightly, for the dependency checks only: an advisory published today is
+  # about a lockfile nobody touched.
+  schedule:
+    - cron: '30 1 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # pwsh, never Git Bash: Git Bash puts its own link.exe ahead of the
+        # MSVC linker and every Rust binary fails to link on Windows.
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Installs the release that rust-toolchain.toml names.
+      - name: Install the Rust toolchain
+        run: >
+          rustup toolchain install &&
+          rustc --version && cargo fmt --version && cargo clippy --version
+
+      - name: Check the Rust formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      - name: Lint the Rust crates
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run the Rust tests
+        run: cargo test --locked
+
+      - name: Set up Node
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.24.0'
+
+      - name: Run the import compatibility checks
+        if: runner.os == 'Linux'
+        run: node tests-js/run.js
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install && cargo --version
+
+      - name: Install cargo-deny
+        env:
+          CARGO_DENY_VERSION: '0.22.3'
+          CARGO_DENY_SHA256: 'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c'
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "${name}.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  ${name}.tar.gz" | sha256sum --check --strict
+          tar -xzf "${name}.tar.gz"
+          sudo install -m 0755 "${name}/cargo-deny" /usr/local/bin/cargo-deny
+          cargo-deny --version
+
+      - name: Check advisories, licences, bans and sources
+        run: cargo deny --locked check

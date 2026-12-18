@@ -1,0 +1,36 @@
+# cargo-deny reads this file from the repository root. CI runs every check on
+# each push and pull request, and the advisories again every night.
+
+[graph]
+all-features = true
+
+[advisories]
+# A crate with a RustSec advisory, unmaintained or yanked fails the run.
+unmaintained = "all"
+yanked = "deny"
+
+[licenses]
+# Every licence a crate in the lockfile needs today. A new licence is a
+# decision, so a crate that brings one fails the run until it is added here.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+# The workspace crates are not published and carry the repository's own
+# licence (LICENSE), which is not an SPDX licence.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

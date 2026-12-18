@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "header": { "slots": null, "params": null },
+  "db": {
+    "version": 2,
+    "entries": [
+      {
+        "type": "totp",
+        "uuid": "6d1c9e5e-4d0b-4a41-9f3a-1f2f9d0f0001",
+        "name": "octocat",
+        "issuer": "GitHub",
+        "note": "",
+        "icon": null,
+        "info": { "secret": "jbswy3dpehpk3pxp", "algo": "SHA1", "digits": 6, "period": 30 }
+      },
+      {
+        "type": "totp",
+        "uuid": "6d1c9e5e-4d0b-4a41-9f3a-1f2f9d0f0002",
+        "name": "user@example.com",
+        "issuer": "Google",
+        "note": "",
+        "icon": null,
+        "info": { "secret": "KRSXG5CTMVRXEZLU", "algo": "SHA1", "digits": 6, "period": 30 }
+      },
+      {
+        "type": "totp",
+        "uuid": "6d1c9e5e-4d0b-4a41-9f3a-1f2f9d0f0003",
+        "name": "",
+        "issuer": "Acme Corp",
+        "info": { "secret": "GEZDGNBVGY3TQOJQ", "algo": "SHA1", "digits": 6, "period": 30 }
+      }
+    ]
+  }
+}

@@ -1,3 +1,36 @@
 # Third-party notices
 
-This repository holds no third-party material yet.
+Code Shesh is not open source (see `LICENSE`). This file lists the third-party material in this repository and in what is built from it, and the licence each part keeps.
+
+## Trademarks
+
+The import code and its test files name other authenticator apps (Aegis, 2FAS, andOTP, Bitwarden, Ente Auth, Google Authenticator, LastPass Authenticator and Raivo OTP) so that their export formats can be read. These names are trademarks of their owners and are used only to identify those products.
+
+## Rust crates
+
+`Cargo.lock` holds 137 crates from crates.io, the test-only ones included. Each crate keeps its own licence; the licence texts ship with each crate's source on crates.io.
+
+Licences, as each crate declares them:
+
+| Crates | Licence expression |
+| ---: | --- |
+| 73 | `MIT OR Apache-2.0` |
+| 29 | `Apache-2.0 OR MIT` |
+| 7 | `MIT/Apache-2.0` |
+| 6 | `MIT` |
+| 3 | `BSD-3-Clause` |
+| 3 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
+| 2 | `Unlicense OR MIT` |
+| 2 | `BSD-3-Clause OR Apache-2.0` |
+| 2 | `BSD-2-Clause OR Apache-2.0 OR MIT` |
+| 2 | `MIT OR Apache-2.0 OR Zlib` |
+| 1 | `0BSD OR MIT OR Apache-2.0` |
+| 1 | `Zlib OR Apache-2.0 OR MIT` |
+| 1 | `MIT OR Apache-2.0 OR BSD-1-Clause` |
+| 1 | `Zlib` |
+| 1 | `MIT OR Zlib OR Apache-2.0` |
+| 1 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` |
+| 1 | `(MIT OR Apache-2.0) AND ISC` |
+| 1 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
+
+`deny.toml` lists the licences allowed, and CI fails when a crate brings another one.

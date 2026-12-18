@@ -1,0 +1,5 @@
+label,secret_base32,logo,issuer,algorithm,digits,period
+GitHub (octocat),JBSWY3DPEHPK3PXP,github,Shesh,SHA1,6,30
+Amazon,NBSWY3DPEB3W64TM,,Shesh,SHA1,6,30
+"Acme, Inc",GEZDGNBVGY3TQOJQ,,Shesh,SHA1,6,30
+Bank,ONXW2ZJAMRXXO2LT,,Shesh,SHA256,8,60

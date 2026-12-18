@@ -1,0 +1,5 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+,,login,GitHub,,,0,https://github.com,octocat,,JBSWY3DPEHPK3PXP
+,,login,Google,,,0,https://google.com,me@example.com,,otpauth://totp/Google:me@example.com?secret=KRSXG5CTMVRXEZLU&issuer=Google
+,,login,No TOTP Here,,,0,https://example.com,nobody,,
+"Work Folder",,login,"Acme, Inc",,,0,https://acme.example,ops,,GEZDGNBVGY3TQOJQ

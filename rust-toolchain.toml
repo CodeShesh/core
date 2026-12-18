@@ -1,0 +1,6 @@
+# The Rust release that CI and the release workflow build with. A new release is
+# adopted only after it has been public for at least seven days.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

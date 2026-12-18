@@ -1,0 +1,28 @@
+[
+  {
+    "issuer": "Amazon",
+    "account": "shopper@example.com",
+    "secret": "NBSWY3DPEB3W64TM",
+    "algorithm": "SHA1",
+    "digits": "6",
+    "kind": "TOTP",
+    "timer": "30",
+    "counter": "0",
+    "pinned": "false",
+    "iconType": "",
+    "iconValue": ""
+  },
+  {
+    "issuer": "Fastmail",
+    "account": "me@example.com",
+    "secret": "MFRGGZDFMZTWQ2LK",
+    "algorithm": "SHA1",
+    "digits": "6",
+    "kind": "TOTP",
+    "timer": "30",
+    "counter": "0",
+    "pinned": "true",
+    "iconType": "",
+    "iconValue": ""
+  }
+]
