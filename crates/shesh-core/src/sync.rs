@@ -253,76 +253,36 @@ pub fn merge_pull(
             .filter_map(|sid| folder_map.get(sid.as_str()).copied())
             .collect();
 
-        if let Some(local) = sc.client_reference.as_deref().and_then(|reference| {
+        let by_reference = sc.client_reference.as_deref().and_then(|reference| {
             data.credentials
-                .iter_mut()
-                .find(|c| c.server_id.is_none() && c.client_reference() == Some(reference))
-        }) {
-            settle_create(local, &sc.id, ServerHolds::Copy(sc, &mapped_folders));
-            continue;
+                .iter()
+                .position(|c| c.server_id.is_none() && c.client_reference() == Some(reference))
+        });
+        if let Some(idx) = by_reference {
+            settle_create(
+                &mut data.credentials[idx],
+                &sc.id,
+                ServerHolds::Copy(sc, &mapped_folders),
+            );
         }
 
-        match data
-            .credentials
-            .iter()
-            .position(|c| c.server_id.as_deref() == Some(sc.id.as_str()))
-        {
+        match by_reference.or_else(|| {
+            data.credentials
+                .iter()
+                .position(|c| c.server_id.as_deref() == Some(sc.id.as_str()))
+        }) {
+            Some(idx) if data.credentials[idx].deleted && sc.is_shared => {
+                data.credentials[idx] = server_copy(sc, mapped_folders, now);
+                stats.pulled += 1;
+            }
+            Some(idx) if data.credentials[idx].deleted => {}
             Some(idx) => {
-                let local = &mut data.credentials[idx];
-                if local.deleted {
-                    continue;
-                }
-                let server_changed = (sc.is_shared && !local.is_shared)
-                    || local.server_revision.unwrap_or(0) != sc.revision;
-                local.is_shared = sc.is_shared;
-                local.shared_by = sc.shared_by.clone();
-                local.collection_ids = sc.collection_ids.clone();
-                if local.is_shared {
-                    local.pending.identity = false;
-                    local.pending.totp = false;
-                }
-                clear_pending_the_server_already_has(local, sc, &mapped_folders);
-                if server_changed {
-                    if !local.pending.identity {
-                        local.label = sc.label.clone();
-                        local.account = sc.account.clone();
-                        local.logo = sc.logo.clone();
-                    }
-                    if !local.pending.folders {
-                        local.folder_ids = mapped_folders;
-                    }
-                    if !local.pending.totp {
-                        local.secret_base32 = sc.secret_base32.clone();
-                        local.algorithm = sc.algorithm.clone();
-                        local.digits = sc.digits;
-                        local.period = sc.period;
-                    }
+                if merge_known_credential(&mut data.credentials[idx], sc, mapped_folders) {
                     stats.pulled += 1;
                 }
-                local.server_revision = Some(sc.revision);
             }
             None => {
-                data.credentials.push(Credential {
-                    id: Uuid::new_v4(),
-                    label: sc.label.clone(),
-                    account: sc.account.clone(),
-                    secret_base32: sc.secret_base32.clone(),
-                    algorithm: sc.algorithm.clone(),
-                    digits: sc.digits,
-                    period: sc.period,
-                    folder_ids: mapped_folders,
-                    logo: sc.logo.clone(),
-                    server_id: Some(sc.id.clone()),
-                    created_at: now,
-                    updated_at: 0,
-                    deleted: false,
-                    is_shared: sc.is_shared,
-                    shared_by: sc.shared_by.clone(),
-                    collection_ids: sc.collection_ids.clone(),
-                    server_revision: Some(sc.revision),
-                    pending: PendingEdits::default(),
-                    create_attempt: None,
-                });
+                data.credentials.push(server_copy(sc, mapped_folders, now));
                 stats.pulled += 1;
             }
         }
@@ -358,6 +318,65 @@ pub fn merge_pull(
     stats.normalized = normalize_site_labels(data);
 
     stats
+}
+
+fn merge_known_credential(
+    local: &mut Credential,
+    sc: &ServerCredential,
+    mapped_folders: Vec<Uuid>,
+) -> bool {
+    let server_changed =
+        (sc.is_shared && !local.is_shared) || local.server_revision.unwrap_or(0) != sc.revision;
+    local.is_shared = sc.is_shared;
+    local.shared_by = sc.shared_by.clone();
+    local.collection_ids = sc.collection_ids.clone();
+    if local.is_shared {
+        local.pending.identity = false;
+        local.pending.totp = false;
+    }
+    clear_pending_the_server_already_has(local, sc, &mapped_folders);
+    if server_changed {
+        if !local.pending.identity {
+            local.label = sc.label.clone();
+            local.account = sc.account.clone();
+            local.logo = sc.logo.clone();
+        }
+        if !local.pending.folders {
+            local.folder_ids = mapped_folders;
+        }
+        if !local.pending.totp {
+            local.secret_base32 = sc.secret_base32.clone();
+            local.algorithm = sc.algorithm.clone();
+            local.digits = sc.digits;
+            local.period = sc.period;
+        }
+    }
+    local.server_revision = Some(sc.revision);
+    server_changed
+}
+
+fn server_copy(sc: &ServerCredential, mapped_folders: Vec<Uuid>, now: i64) -> Credential {
+    Credential {
+        id: Uuid::new_v4(),
+        label: sc.label.clone(),
+        account: sc.account.clone(),
+        secret_base32: sc.secret_base32.clone(),
+        algorithm: sc.algorithm.clone(),
+        digits: sc.digits,
+        period: sc.period,
+        folder_ids: mapped_folders,
+        logo: sc.logo.clone(),
+        server_id: Some(sc.id.clone()),
+        created_at: now,
+        updated_at: 0,
+        deleted: false,
+        is_shared: sc.is_shared,
+        shared_by: sc.shared_by.clone(),
+        collection_ids: sc.collection_ids.clone(),
+        server_revision: Some(sc.revision),
+        pending: PendingEdits::default(),
+        create_attempt: None,
+    }
 }
 
 fn give_up_renames_onto_taken_names(data: &mut VaultData, server_folders: &[ServerFolder]) {
@@ -2872,6 +2891,31 @@ mod tests {
         clear_sent_groups(&mut local, &sent, &PendingEdits::default());
 
         assert!(local.pending.identity);
+    }
+
+    #[test]
+    fn a_deleted_code_the_server_now_shares_is_kept_as_shared_and_not_deleted() {
+        let mut data = empty_data();
+        let mut tombstone = synced("Personal", 1, 1);
+        tombstone.deleted = true;
+        tombstone.secret_base32.clear();
+        data.credentials.push(tombstone);
+        let resp = SyncPullResponse {
+            credentials: vec![ServerCredential {
+                is_shared: true,
+                collection_ids: vec!["team".to_string()],
+                ..server_row(1, "Personal", 2)
+            }],
+            ..Default::default()
+        };
+
+        merge_pull(&mut data, &resp, 500, 400);
+
+        let kept = &data.credentials[0];
+        assert!(kept.is_shared && !kept.deleted);
+        assert_eq!(kept.server_id.as_deref(), Some(sid(1).as_str()));
+        assert_eq!(kept.secret_base32, shared_secret());
+        assert!(plan_credential_push(&data, &HashSet::new()).is_empty());
     }
 
     #[test]

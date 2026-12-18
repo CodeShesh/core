@@ -188,24 +188,27 @@ enum Restriction {
 }
 
 impl Restriction {
-    fn apply(&self, vault: &mut Vault, now: i64) {
+    fn apply(&self, vault: &mut Vault, now: i64) -> sync::OrgWipe {
         match self {
             Restriction::Unlinked => {
                 sync::wipe_account_data(vault.data_mut(), now);
+                sync::OrgWipe::default()
             }
             Restriction::Denied => {
                 vault.set_server_denied(true);
-                sync::wipe_org_material(vault.data_mut(), now, &[]);
+                sync::wipe_org_material(vault.data_mut(), now, &[])
             }
             Restriction::OrgRevoked(kept) => {
-                sync::wipe_org_material(vault.data_mut(), now, kept);
+                let removed = sync::wipe_org_material(vault.data_mut(), now, kept);
                 vault.set_org_access(Some(sync::ORG_ACCESS_REVOKED.to_string()), None, false);
+                removed
             }
             Restriction::OrgWithdrawn(withdrawal) => {
-                sync::wipe_withdrawn_org_material(vault.data_mut(), now, withdrawal);
+                sync::wipe_withdrawn_org_material(vault.data_mut(), now, withdrawal)
             }
             Restriction::OrgUnverified => {
                 vault.set_org_access(None, None, false);
+                sync::OrgWipe::default()
             }
         }
     }
@@ -247,6 +250,12 @@ fn commit_restricted(
         state.pending_restrictions.clear();
     }
     saved.map_err(map_vault_err)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RunStop {
+    Cancelled,
+    Relink,
 }
 
 fn vet_link_origin(server_url: Option<String>) -> Result<String, String> {
@@ -690,6 +699,32 @@ impl Core {
             credentials_kept: stats.credentials_kept as u32,
         });
         commit_restricted(&mut state, Restriction::Unlinked, next)
+    }
+
+    fn run_failure(
+        &self,
+        op: &Operation,
+        report: &mut SyncReport,
+        failure: HttpErr,
+        failed: Option<&str>,
+    ) -> Result<Option<RunStop>, CoreError> {
+        match failure {
+            HttpErr::Unlinked => self.sync_unlinked(op).map(|_| None),
+            HttpErr::Cancelled => Ok(Some(RunStop::Cancelled)),
+            HttpErr::TransportKeyRequired => {
+                report
+                    .errors
+                    .push(require_relink(&mut *op.current_state()?));
+                Ok(Some(RunStop::Relink))
+            }
+            failure => {
+                if let Some(failed) = failed {
+                    report.offline |= matches!(failure, HttpErr::Transport);
+                    report.errors.push(failed.to_string());
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn sync_unlinked(&self, op: &Operation) -> Result<SyncReport, CoreError> {
@@ -1326,18 +1361,16 @@ impl Core {
                     policy_in_answer,
                 );
             let restriction = match sync::revoked_org_grant(&pull) {
-                Some(kept) => {
-                    let removed = sync::wipe_org_material(v.data_mut(), now, &kept);
-                    report.deleted = removed.credentials_removed as u32;
-                    let removed_any = removed.credentials_removed + removed.collections_removed > 0;
-                    (removed_any || turned_off).then_some(Restriction::OrgRevoked(kept))
-                }
+                Some(kept) => Some(Restriction::OrgRevoked(kept)),
                 None => turned_off.then_some(Restriction::OrgUnverified),
             };
             if let Some(restriction) = restriction {
-                restriction.apply(&mut v, now);
-                commit_restricted(&mut state, restriction, v.clone())?;
-                op.rebase(&state);
+                let removed = restriction.apply(&mut v, now);
+                report.deleted = removed.credentials_removed as u32;
+                if turned_off || removed.credentials_removed + removed.collections_removed > 0 {
+                    commit_restricted(&mut state, restriction, v.clone())?;
+                    op.rebase(&state);
+                }
             }
 
             let before_merge = v.clone();
@@ -1419,13 +1452,12 @@ impl Core {
             jobs
         };
 
-        let mut cancelled = false;
-        let mut relink = false;
+        let mut stop: Option<RunStop> = None;
         let mut folder_ids_resolved: Vec<(uuid::Uuid, String)> = Vec::new();
         let mut folder_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut folder_names_sent: Vec<(uuid::Uuid, String)> = Vec::new();
         for job in folder_jobs {
-            if cancelled || relink {
+            if stop.is_some() {
                 break;
             }
             match job {
@@ -1447,19 +1479,10 @@ impl Core {
                                 report.pushed += 1;
                             }
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
-                        Err(HttpErr::TransportKeyRequired) => {
-                            report
-                                .errors
-                                .push(require_relink(&mut *op.current_state()?));
-                            relink = true;
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("folder_push_failed"))?
                         }
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("folder_push_failed".to_string());
-                        }
-                        Err(_) => report.errors.push("folder_push_failed".to_string()),
                     }
                 }
                 FolderJob::Update {
@@ -1481,19 +1504,10 @@ impl Core {
                             folder_names_sent.push((local_id, name));
                             report.pushed += 1;
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
-                        Err(HttpErr::TransportKeyRequired) => {
-                            report
-                                .errors
-                                .push(require_relink(&mut *op.current_state()?));
-                            relink = true;
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("folder_push_failed"))?
                         }
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("folder_push_failed".to_string());
-                        }
-                        Err(_) => report.errors.push("folder_push_failed".to_string()),
                     }
                 }
                 FolderJob::Delete {
@@ -1513,19 +1527,10 @@ impl Core {
                             folder_tombstones_done.push(local_id);
                             report.pushed += 1;
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
-                        Err(HttpErr::TransportKeyRequired) => {
-                            report
-                                .errors
-                                .push(require_relink(&mut *op.current_state()?));
-                            relink = true;
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("folder_delete_failed"))?
                         }
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("folder_delete_failed".to_string());
-                        }
-                        Err(_) => report.errors.push("folder_delete_failed".to_string()),
                     }
                 }
             }
@@ -1557,60 +1562,64 @@ impl Core {
                 .collect();
 
             let mut jobs = Vec::new();
-            let withheld: HashSet<String> = pull.withheld_ids.iter().cloned().collect();
-            for action in sync::plan_credential_push(v.data(), &withheld) {
-                match action {
-                    CredentialPush::Create(uuid) => {
-                        if let Some(c) = v.data_mut().credentials.iter_mut().find(|c| c.id == uuid)
-                        {
-                            let client_reference = c.mark_create_sent().to_string();
-                            let folder_ids: Vec<&str> = c
-                                .folder_ids
-                                .iter()
-                                .filter_map(|fid| folder_id_map.get(fid).map(String::as_str))
-                                .collect();
-                            let payload = json!({
-                                "label": sync::compose_site_label(&c.label, c.account.as_deref()),
-                                "secret_base32": c.secret_base32,
-                                "logo": c.logo,
-                                "folder_ids": folder_ids,
-                                "algorithm": c.algorithm,
-                                "digits": c.digits,
-                                "period": c.period,
-                                "client_reference": client_reference,
-                            });
-                            jobs.push(CredentialJob::Create {
-                                folders_sent: folder_ids.len() == c.folder_ids.len(),
-                                client_reference,
-                                payload,
-                                sent: Box::new(c.clone()),
-                            });
-                        }
-                    }
-                    CredentialPush::Update {
-                        local_id,
-                        server_id,
-                    } => {
-                        if let Some(c) = v.data().credentials.iter().find(|c| c.id == local_id) {
-                            let plan = sync::plan_credential_update(c, &folder_id_map);
-                            if plan.put.is_some() || plan.rotate.is_some() {
-                                jobs.push(CredentialJob::Update {
-                                    server_id,
-                                    plan,
+            if stop.is_none() {
+                let withheld: HashSet<String> = pull.withheld_ids.iter().cloned().collect();
+                for action in sync::plan_credential_push(v.data(), &withheld) {
+                    match action {
+                        CredentialPush::Create(uuid) => {
+                            if let Some(c) =
+                                v.data_mut().credentials.iter_mut().find(|c| c.id == uuid)
+                            {
+                                let client_reference = c.mark_create_sent().to_string();
+                                let folder_ids: Vec<&str> = c
+                                    .folder_ids
+                                    .iter()
+                                    .filter_map(|fid| folder_id_map.get(fid).map(String::as_str))
+                                    .collect();
+                                let payload = json!({
+                                    "label": sync::compose_site_label(&c.label, c.account.as_deref()),
+                                    "secret_base32": c.secret_base32,
+                                    "logo": c.logo,
+                                    "folder_ids": folder_ids,
+                                    "algorithm": c.algorithm,
+                                    "digits": c.digits,
+                                    "period": c.period,
+                                    "client_reference": client_reference,
+                                });
+                                jobs.push(CredentialJob::Create {
+                                    folders_sent: folder_ids.len() == c.folder_ids.len(),
+                                    client_reference,
+                                    payload,
                                     sent: Box::new(c.clone()),
                                 });
                             }
                         }
-                    }
-                    CredentialPush::Delete {
-                        local_id,
-                        server_id,
-                    } => jobs.push(CredentialJob::Delete {
-                        local_id,
-                        server_id,
-                    }),
-                    CredentialPush::PurgeTombstone(local_id) => {
-                        v.data_mut().credentials.retain(|c| c.id != local_id)
+                        CredentialPush::Update {
+                            local_id,
+                            server_id,
+                        } => {
+                            if let Some(c) = v.data().credentials.iter().find(|c| c.id == local_id)
+                            {
+                                let plan = sync::plan_credential_update(c, &folder_id_map);
+                                if plan.put.is_some() || plan.rotate.is_some() {
+                                    jobs.push(CredentialJob::Update {
+                                        server_id,
+                                        plan,
+                                        sent: Box::new(c.clone()),
+                                    });
+                                }
+                            }
+                        }
+                        CredentialPush::Delete {
+                            local_id,
+                            server_id,
+                        } => jobs.push(CredentialJob::Delete {
+                            local_id,
+                            server_id,
+                        }),
+                        CredentialPush::PurgeTombstone(local_id) => {
+                            v.data_mut().credentials.retain(|c| c.id != local_id)
+                        }
                     }
                 }
             }
@@ -1622,7 +1631,7 @@ impl Core {
         let mut cred_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut cred_groups_sent: Vec<(Credential, PendingEdits)> = Vec::new();
         for job in cred_jobs {
-            if cancelled || relink {
+            if stop.is_some() {
                 break;
             }
             match job {
@@ -1672,19 +1681,10 @@ impl Core {
                                 report.errors.push(LIMIT_ERR.to_string());
                             }
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
-                        Err(HttpErr::TransportKeyRequired) => {
-                            report
-                                .errors
-                                .push(require_relink(&mut *op.current_state()?));
-                            relink = true;
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("cred_push_failed"))?
                         }
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("cred_push_failed".to_string());
-                        }
-                        Err(_) => report.errors.push("cred_push_failed".to_string()),
                     }
                 }
                 CredentialJob::Update {
@@ -1706,7 +1706,7 @@ impl Core {
                         ),
                     ];
                     for (method, path, body) in calls {
-                        if cancelled || relink {
+                        if stop.is_some() {
                             break;
                         }
                         let Some(body) = body else { continue };
@@ -1728,19 +1728,10 @@ impl Core {
                                 }
                                 report.pushed += 1;
                             }
-                            Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
-                            Err(HttpErr::TransportKeyRequired) => {
-                                report
-                                    .errors
-                                    .push(require_relink(&mut *op.current_state()?));
-                                relink = true;
+                            Err(e) => {
+                                stop =
+                                    self.run_failure(&op, &mut report, e, Some("cred_push_failed"))?
                             }
-                            Err(HttpErr::Cancelled) => cancelled = true,
-                            Err(HttpErr::Transport) => {
-                                report.offline = true;
-                                report.errors.push("cred_push_failed".to_string());
-                            }
-                            Err(_) => report.errors.push("cred_push_failed".to_string()),
                         }
                     }
                     if groups.any() {
@@ -1764,41 +1755,24 @@ impl Core {
                             cred_tombstones_done.push(local_id);
                             report.pushed += 1;
                         }
-                        Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
-                        Err(HttpErr::TransportKeyRequired) => {
-                            report
-                                .errors
-                                .push(require_relink(&mut *op.current_state()?));
-                            relink = true;
+                        Err(e) => {
+                            stop =
+                                self.run_failure(&op, &mut report, e, Some("cred_delete_failed"))?
                         }
-                        Err(HttpErr::Cancelled) => cancelled = true,
-                        Err(HttpErr::Transport) => {
-                            report.offline = true;
-                            report.errors.push("cred_delete_failed".to_string());
-                        }
-                        Err(_) => report.errors.push("cred_delete_failed".to_string()),
                     }
                 }
             }
         }
 
-        let me = if cancelled || relink {
+        let me = if stop.is_some() {
             None
         } else {
             match api_get_json::<serde_json::Value>(&client, &server, ME_ROUTE, &token, &tp) {
                 Ok(me) => Some(me),
-                Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
-                Err(HttpErr::Cancelled) => {
-                    cancelled = true;
+                Err(e) => {
+                    stop = self.run_failure(&op, &mut report, e, None)?;
                     None
                 }
-                Err(HttpErr::TransportKeyRequired) => {
-                    report
-                        .errors
-                        .push(require_relink(&mut *op.current_state()?));
-                    None
-                }
-                Err(_) => None,
             }
         };
 
@@ -1849,12 +1823,12 @@ impl Core {
             v.set_last_server_check(now);
             v.set_server_denied(false);
             commit(&mut state, v)?;
-            if !cancelled && report.errors.is_empty() {
+            if stop.is_none() && report.errors.is_empty() {
                 state.needs_reauth = false;
             }
         }
 
-        if cancelled {
+        if stop == Some(RunStop::Cancelled) {
             return Err(CANCELLED_ERR.into());
         }
         Ok(report)
@@ -2036,7 +2010,7 @@ mod tests {
     use crate::client::ClientKind;
     use crate::core::tests::host_in;
     use crate::core::Reauth;
-    use crate::dto::CredentialInput;
+    use crate::dto::{CredentialInput, CredentialPatch};
     use crate::http::fake::{plain, FakeHttp};
     use crate::http::{HttpRequest, HttpResponse};
     use crate::policy::test_trust::PolicySigner;
@@ -4616,6 +4590,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_run_stopped_in_the_folder_phase_keeps_its_unsent_codes_not_sent() {
+        for stopped_by in ["replaced key", "cancel"] {
+            let account = linked(ClientKind::Desktop);
+            let kind = account.wire.kind;
+            account.core.folder_add("First".into()).unwrap();
+            account.core.folder_add("Second".into()).unwrap();
+            let id = add_local(&account.core, "Local");
+            let wire = account.wire.clone();
+            let stale = json!({ "detail": kind.replaced_key_code() }).to_string();
+            let folder_posts = Arc::new(Mutex::new(0));
+            let http = FakeHttp::answering(move |req| {
+                if path_of(req) == kind.sync_route() {
+                    return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
+                }
+                assert_eq!(line(req), format!("POST {FOLDERS_ROUTE}"));
+                let mut posts = folder_posts.lock().unwrap();
+                *posts += 1;
+                match (*posts, stopped_by) {
+                    (1, _) => Ok(wire.sealed(req, 200, &json!({ "id": random_id() }))),
+                    (_, "cancel") => Err(HttpError::Cancelled),
+                    _ => Ok(plain(401, &stale)),
+                }
+            });
+
+            let outcome = account.core.sync_now(&http, true);
+
+            match stopped_by {
+                "cancel" => assert_eq!(code(outcome), CANCELLED_ERR),
+                _ => assert_eq!(outcome.unwrap().errors, ["reauth_required"]),
+            }
+            assert_eq!(
+                stored(&account.core, &id).unwrap().create_state(),
+                CreateState::NotSent,
+                "{stopped_by}"
+            );
+            assert_eq!(
+                account.core.list_data().unwrap().folders.len(),
+                2,
+                "{stopped_by}"
+            );
+            assert_eq!(
+                with_vault(&account.core, |v| v
+                    .data()
+                    .folders
+                    .iter()
+                    .filter(|f| f.server_id.is_some())
+                    .count()),
+                1,
+                "{stopped_by}"
+            );
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum IdFrom {
         LinkResult,
@@ -6137,6 +6165,107 @@ mod tests {
                 assert!(!sent_lines(&shown).iter().any(|l| l.starts_with("DELETE")));
                 assert!(stored(&account.core, &id).unwrap().deleted);
                 assert_eq!(labels(&account.core), ["Local"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_create_moved_into_an_organization_follows_the_shared_code_rules() {
+        for change in ["none", "edit", "delete"] {
+            for granted in [true, false] {
+                let case = format!("{change}, granted: {granted}");
+                let (account, mut org) = org_linked(true);
+                let id = add_local(&account.core, "Local");
+                let reference: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                let (wire, seen, first) = (
+                    account.wire.clone(),
+                    Arc::clone(&reference),
+                    org.granting(&account),
+                );
+                let lost = FakeHttp::answering(move |req| match path_of(req).as_str() {
+                    CREDENTIALS_ROUTE => {
+                        *seen.lock().unwrap() = wire.opened(req)["client_reference"]
+                            .as_str()
+                            .map(String::from);
+                        Err(HttpError::Unreachable)
+                    }
+                    ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+                    _ => Ok(wire.sealed(req, 200, &first)),
+                });
+                account.core.sync_now(&lost, true).unwrap();
+                let reference = reference.lock().unwrap().clone().unwrap();
+                let secret = stored(&account.core, &id).unwrap().secret_base32;
+                match change {
+                    "edit" => account
+                        .core
+                        .credential_update(
+                            id.clone(),
+                            CredentialPatch {
+                                label: Some("Renamed".into()),
+                                ..CredentialPatch::default()
+                            },
+                        )
+                        .unwrap(),
+                    "delete" => account.core.credential_delete(id.clone()).unwrap(),
+                    _ => {}
+                }
+                if !granted {
+                    org.org_id = random_id();
+                }
+                let shared_id = random_id();
+                let mut moved = server_credential(&shared_id, "Local");
+                moved["secret_base32"] = json!(secret);
+                moved["is_shared"] = json!(true);
+                moved["collection_ids"] = json!([org.collection_id]);
+                moved["shared_by"] = json!("manager@example.com");
+                moved["client_reference"] = json!(reference);
+                let mut answer = if granted {
+                    org.granting(&account)
+                } else {
+                    org.without_a_policy(&account)
+                };
+                answer["credentials"].as_array_mut().unwrap().push(moved);
+                let wire = account.wire.clone();
+                let pull = FakeHttp::answering(move |req| match path_of(req).as_str() {
+                    ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+                    _ => Ok(wire.sealed(req, 200, &answer)),
+                });
+
+                account.core.sync_now(&pull, true).unwrap();
+
+                assert_eq!(
+                    sent_lines(&pull),
+                    vec![
+                        format!("GET {}", ClientKind::Desktop.sync_route()),
+                        format!("GET {ME_ROUTE}"),
+                    ],
+                    "{case}"
+                );
+                let local = with_vault(&account.core, |v| {
+                    v.data()
+                        .credentials
+                        .iter()
+                        .find(|c| c.server_id.as_deref() == Some(shared_id.as_str()))
+                        .cloned()
+                })
+                .unwrap();
+                assert!(local.is_shared && !local.deleted, "{case}");
+                assert_eq!(local.collection_ids, [org.collection_id.clone()], "{case}");
+                assert_eq!(
+                    local.shared_by.as_deref(),
+                    Some("manager@example.com"),
+                    "{case}"
+                );
+                assert_eq!(local.label, "Local", "{case}");
+                assert_eq!(local.pending, PendingEdits::default(), "{case}");
+                assert_eq!(
+                    account
+                        .core
+                        .code_for(local.id.to_string(), now_unix())
+                        .is_ok(),
+                    granted,
+                    "{case}"
+                );
             }
         }
     }
