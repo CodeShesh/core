@@ -110,12 +110,14 @@ jobs:
         run: |
           set -euo pipefail
           out="${RUNNER_TEMP}/bindings"
-          mkdir -p "${out}/lib-default" "${out}/lib-probe"
+          mkdir -p "${out}/lib-default" "${out}/lib-probe" "${out}/lib-release-probe"
           cargo build --locked -p shesh-ffi
           cp target/debug/libshesh_ffi.so "${out}/lib-default/"
           cargo build --locked -p shesh-ffi --features panic-probe
           cp target/debug/libshesh_ffi.so "${out}/lib-probe/"
-          for variant in default probe; do
+          cargo build --locked --release -p shesh-ffi --features panic-probe
+          cp target/release/libshesh_ffi.so "${out}/lib-release-probe/"
+          for variant in default probe release-probe; do
             cargo run --locked -p shesh-ffi --features cli --bin uniffi-bindgen -- \
               generate "${out}/lib-${variant}/libshesh_ffi.so" \
               --language kotlin --no-format --out-dir "${out}/${variant}"
@@ -135,6 +137,9 @@ jobs:
           fi
           grep -rqF "${probe}" "${out}/probe" \
             || { echo "::error::The panic-probe bindings have no probe function"; exit 1; }
+          if grep -rqF "${probe}" "${out}/release-probe"; then
+            echo "::error::A release build with panic-probe exposes the probe"; exit 1
+          fi
 
   deny:
     runs-on: ubuntu-latest

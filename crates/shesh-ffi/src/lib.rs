@@ -181,7 +181,7 @@ impl Core {
     }
 }
 
-#[cfg(feature = "panic-probe")]
+#[cfg(all(feature = "panic-probe", debug_assertions))]
 #[uniffi::export]
 pub fn probe_panic() {
     panic!("probe_panic");

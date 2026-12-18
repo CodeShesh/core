@@ -34,11 +34,11 @@ cargo build --locked -p shesh-ffi
 cargo run --locked -p shesh-ffi --features cli --bin uniffi-bindgen -- generate target/debug/libshesh_ffi.so --language kotlin --out-dir <dir>
 ```
 
-Library-mode generation reads the unstripped host library, and writes one Kotlin package per crate (`uniffi.shesh_core` and `uniffi.shesh_ffi`). The `panic-probe` feature of `shesh-ffi` adds `probe_panic`, which panics on purpose so that an app's debug build can show a panic arriving as an error. Never enable it in a release. To generate its bindings, build with `--features panic-probe` and copy the library aside first, because `cargo run` rebuilds `target/debug/libshesh_ffi.so` without that feature.
+Library-mode generation reads the unstripped host library, and writes one Kotlin package per crate (`uniffi.shesh_core` and `uniffi.shesh_ffi`). The `panic-probe` feature of `shesh-ffi` adds `probe_panic`, which panics on purpose so that an app's debug build can show a panic arriving as an error. A release build leaves it out even with the feature on. To generate its bindings, build with `--features panic-probe` and copy the library aside first, because `cargo run` rebuilds `target/debug/libshesh_ffi.so` without that feature.
 
 `node tests-js/run.js` builds and runs the `aegis_crosscheck` example, so it needs the Rust toolchain too. `node tests-js/run.js --update` rewrites `expected-site.json` from the fixtures; review the diff before you commit it.
 
-CI (`.github/workflows/ci.yml`) runs clippy and the tests on Linux and Windows, clippy on `shesh-core` alone so that the build without the `ffi` feature is checked too, and the format check, `run.js` and `cargo deny` on Linux only. Its `android` job builds `shesh-ffi` for both Android targets, generates the Kotlin bindings with and without `panic-probe`, and fails when `Core` or `Http` is missing from them or the default bindings expose the probe. `.github/workflows/gitleaks.yml` scans the whole history with gitleaks.
+CI (`.github/workflows/ci.yml`) runs clippy and the tests on Linux and Windows, clippy on `shesh-core` alone so that the build without the `ffi` feature is checked too, and the format check, `run.js` and `cargo deny` on Linux only. Its `android` job builds `shesh-ffi` for both Android targets, generates the Kotlin bindings with and without `panic-probe`, and fails when `Core` or `Http` is missing from them or when the default bindings or a release build with `panic-probe` expose the probe. `.github/workflows/gitleaks.yml` scans the whole history with gitleaks.
 
 ## Hard rules
 
