@@ -51,6 +51,9 @@ struct State {
     last_server_contact: u64,
     net: account::NetState,
     account_unlinked: Option<AccountUnlinkedDto>,
+    link_epoch: u64,
+    denials: u64,
+    pending_restrictions: Vec<account::PendingRestriction>,
 }
 
 fn commit(state: &mut State, next: Vault) -> Result<(), CoreError> {
@@ -65,6 +68,7 @@ fn commit_then(
     let saved = next.save();
     if reached_disk(&saved) {
         state.vault = Some(next);
+        state.pending_restrictions.clear();
         published(state);
     }
     saved.map_err(map_vault_err)
@@ -219,6 +223,11 @@ impl Core {
             vault.linked_user_id(),
         );
         vault.set_client_policy(usable_policy);
+        if account::reapply_restrictions(&state.pending_restrictions, &mut vault)
+            && reached_disk(&vault.save())
+        {
+            state.pending_restrictions.clear();
+        }
         state.vault = Some(vault);
         state.unlock_generation += 1;
         state.last_activity = Some(Instant::now());

@@ -848,17 +848,17 @@ pub fn wipe_org_material(data: &mut VaultData, now: i64, kept_ids: &[String]) ->
     stats
 }
 
-pub fn wipe_revoked_org_material(data: &mut VaultData, resp: &SyncPullResponse, now: i64) -> usize {
+pub fn revoked_org_grant(resp: &SyncPullResponse) -> Option<Vec<String>> {
     if !org_access_is_revoked(resp.org_access.as_deref()) {
-        return 0;
+        return None;
     }
-    let granted: Vec<String> = resp
-        .credentials
-        .iter()
-        .map(|c| c.id.clone())
-        .chain(resp.withheld_ids.iter().cloned())
-        .collect();
-    wipe_org_material(data, now, &granted).credentials_removed
+    Some(
+        resp.credentials
+            .iter()
+            .map(|c| c.id.clone())
+            .chain(resp.withheld_ids.iter().cloned())
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3078,7 +3078,8 @@ mod tests {
             ..Default::default()
         };
 
-        let removed = wipe_revoked_org_material(&mut data, &pull, 500);
+        let kept = revoked_org_grant(&pull).unwrap();
+        let removed = wipe_org_material(&mut data, 500, &kept).credentials_removed;
         merge_pull(&mut data, &pull, 500, 400);
 
         assert_eq!(removed, 1);
@@ -3100,21 +3101,23 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(wipe_revoked_org_material(&mut data, &pull, 500), 0);
+        let kept = revoked_org_grant(&pull).unwrap();
+        assert_eq!(
+            wipe_org_material(&mut data, 500, &kept).credentials_removed,
+            0
+        );
         assert_eq!(data.credentials.len(), 1);
     }
 
     #[test]
     fn an_answer_without_a_revocation_wipes_nothing() {
-        let mut data = empty_data();
-        let mut org = synced("Org code", 1, 1);
-        org.is_shared = true;
-        data.credentials.push(org);
+        let active = SyncPullResponse {
+            org_access: Some("active".to_string()),
+            ..Default::default()
+        };
 
-        let removed = wipe_revoked_org_material(&mut data, &SyncPullResponse::default(), 500);
-
-        assert_eq!(removed, 0);
-        assert_eq!(data.credentials.len(), 1);
+        assert_eq!(revoked_org_grant(&SyncPullResponse::default()), None);
+        assert_eq!(revoked_org_grant(&active), None);
     }
 
     fn linked_data(server: &str, key: Option<&str>) -> VaultData {
