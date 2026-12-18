@@ -177,9 +177,10 @@ mod tests {
             c.device_route("row-1"),
             "/api/users/me/desktop-devices/row-1"
         );
+        let token = uuid::Uuid::new_v4().to_string();
         assert_eq!(
-            c.approval_url("https://shesh.net", "tok"),
-            "https://shesh.net/connect/desktop?token=tok"
+            c.approval_url("https://shesh.net", &token),
+            format!("https://shesh.net/connect/desktop?token={token}")
         );
         assert_eq!(c.request_label(), "shesh-desktop-request-v1");
         assert_eq!(c.response_label(), "shesh-desktop-response-v1");
@@ -208,9 +209,10 @@ mod tests {
             c.device_route("row-1"),
             "/api/users/me/android-devices/row-1"
         );
+        let token = uuid::Uuid::new_v4().to_string();
         assert_eq!(
-            c.approval_url("https://shesh.net", "tok"),
-            "https://shesh.net/connect/android?token=tok"
+            c.approval_url("https://shesh.net", &token),
+            format!("https://shesh.net/connect/android?token={token}")
         );
         assert_eq!(c.request_label(), "shesh-android-request-v1");
         assert_eq!(c.response_label(), "shesh-android-response-v1");

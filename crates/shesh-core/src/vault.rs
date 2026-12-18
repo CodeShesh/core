@@ -452,13 +452,22 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     write_copy(SavedFile::Vault, path, bytes)
 }
 
-pub fn read_install_header(path: &Path) -> Option<crate::install::InstallState> {
-    let raw = std::fs::read(path).ok()?;
-    let env: Envelope = serde_json::from_slice(&raw).ok()?;
-    if env.format != FORMAT_TAG {
-        return None;
-    }
-    env.install
+pub fn read_install_header(
+    path: &Path,
+) -> Result<Option<crate::install::InstallState>, VaultError> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(VaultError::Io(e)),
+    };
+    let Ok(env) = serde_json::from_slice::<Envelope>(&raw) else {
+        return Ok(None);
+    };
+    Ok(if env.format == FORMAT_TAG {
+        env.install
+    } else {
+        None
+    })
 }
 
 pub fn write_install_header(
@@ -533,6 +542,16 @@ impl Vault {
         master_password: &str,
         install: Option<crate::install::InstallState>,
     ) -> Result<Vault, VaultError> {
+        let vault = Vault::new_unsaved(path, master_password, install)?;
+        vault.save()?;
+        Ok(vault)
+    }
+
+    pub(crate) fn new_unsaved(
+        path: impl AsRef<Path>,
+        master_password: &str,
+        install: Option<crate::install::InstallState>,
+    ) -> Result<Vault, VaultError> {
         let path = path.as_ref().to_path_buf();
         if path.exists() {
             return Err(VaultError::FileExists);
@@ -579,7 +598,6 @@ impl Vault {
             key,
             install,
         };
-        vault.save()?;
         Ok(vault)
     }
 
@@ -666,7 +684,7 @@ impl Vault {
             },
             nonce: BASE64.encode(&nonce_bytes),
             data: String::new(),
-            install: read_install_header(&self.path).or_else(|| self.install.clone()),
+            install: read_install_header(&self.path)?.or_else(|| self.install.clone()),
         };
 
         let key_bytes: &Key<Aes256Gcm> = (&*self.key).into();
@@ -1766,7 +1784,10 @@ mod tests {
         write_install_header(&path, &install("id-1", r"D:\Portable\Shesh")).unwrap();
 
         assert_eq!(crypto_fields(&path), before, "ciphertext must not change");
-        assert_eq!(read_install_header(&path).unwrap().install_id, "id-1");
+        assert_eq!(
+            read_install_header(&path).unwrap().unwrap().install_id,
+            "id-1"
+        );
 
         let v = Vault::unlock(&path, &password).unwrap();
         assert_eq!(v.list_credentials().len(), 1);
@@ -1787,7 +1808,7 @@ mod tests {
         write_install_header(&path, &next).unwrap();
 
         assert_eq!(crypto_fields(&path), after_first);
-        let back = read_install_header(&path).unwrap();
+        let back = read_install_header(&path).unwrap().unwrap();
         assert_eq!(back, next);
     }
 
@@ -1802,10 +1823,16 @@ mod tests {
 
         v.add_credential(sample_credential("Acme", "JBSWY3DPEHPK3PXP"));
         v.save().unwrap();
-        assert_eq!(read_install_header(&path).unwrap().install_id, "id-locked");
+        assert_eq!(
+            read_install_header(&path).unwrap().unwrap().install_id,
+            "id-locked"
+        );
 
         v.change_master_password(&new_password).unwrap();
-        assert_eq!(read_install_header(&path).unwrap().install_id, "id-locked");
+        assert_eq!(
+            read_install_header(&path).unwrap().unwrap().install_id,
+            "id-locked"
+        );
         assert!(Vault::unlock(&path, &new_password).is_ok());
     }
 
@@ -1815,12 +1842,12 @@ mod tests {
         let (_dir, path) = tmp_vault_path();
         let seed = install("id-seed", r"D:\Shesh");
         let v = Vault::create_with_install(&path, &password, Some(seed.clone())).unwrap();
-        assert_eq!(read_install_header(&path).unwrap(), seed);
+        assert_eq!(read_install_header(&path).unwrap().unwrap(), seed);
         drop(v);
         let mut v = Vault::unlock(&path, &password).unwrap();
         v.add_credential(sample_credential("Acme", "JBSWY3DPEHPK3PXP"));
         v.save().unwrap();
-        assert_eq!(read_install_header(&path).unwrap(), seed);
+        assert_eq!(read_install_header(&path).unwrap().unwrap(), seed);
     }
 
     #[test]
@@ -1838,7 +1865,7 @@ mod tests {
         assert_eq!(env["version"], FORMAT_VERSION);
         std::fs::write(&path, serde_json::to_vec(&env).unwrap()).unwrap();
 
-        assert!(read_install_header(&path).is_none());
+        assert!(read_install_header(&path).unwrap().is_none());
         let v = Vault::unlock(&path, &password).unwrap();
         assert_eq!(v.list_credentials().len(), 1);
     }
@@ -1846,7 +1873,7 @@ mod tests {
     #[test]
     fn header_access_on_a_missing_or_foreign_file_is_not_a_panic() {
         let (dir, path) = tmp_vault_path();
-        assert!(read_install_header(&path).is_none());
+        assert!(read_install_header(&path).unwrap().is_none());
         assert!(matches!(
             write_install_header(&path, &install("x", "y")),
             Err(VaultError::FileNotFound)
@@ -1854,7 +1881,7 @@ mod tests {
 
         let foreign = dir.path().join("notes.txt");
         std::fs::write(&foreign, b"just some text").unwrap();
-        assert!(read_install_header(&foreign).is_none());
+        assert!(read_install_header(&foreign).unwrap().is_none());
         assert!(matches!(
             write_install_header(&foreign, &install("x", "y")),
             Err(VaultError::Corrupt)
@@ -2054,7 +2081,7 @@ mod tests {
         header.forced_skips_used = 2;
         write_install_header(&path, &header).unwrap();
 
-        assert_eq!(read_install_header(&path).unwrap(), header);
+        assert_eq!(read_install_header(&path).unwrap().unwrap(), header);
         let v = Vault::unlock(&path, &password).unwrap();
         assert_eq!(v.list_credentials().len(), 1);
     }
@@ -2271,13 +2298,22 @@ mod tests {
         save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncFile);
         write_install_header(&path, &install("id-1", "")).unwrap_err();
         assert!(leftover_tmp_files(dir.path()).is_empty());
-        assert!(read_install_header(&path).is_none());
+        assert!(read_install_header(&path).unwrap().is_none());
         let bak = with_suffix(&path, ".bak");
-        assert_eq!(read_install_header(&bak).unwrap().install_id, "id-1");
+        assert_eq!(
+            read_install_header(&bak).unwrap().unwrap().install_id,
+            "id-1"
+        );
 
         write_install_header(&path, &install("id-2", "")).unwrap();
-        assert_eq!(read_install_header(&path).unwrap().install_id, "id-2");
-        assert_eq!(read_install_header(&bak).unwrap().install_id, "id-2");
+        assert_eq!(
+            read_install_header(&path).unwrap().unwrap().install_id,
+            "id-2"
+        );
+        assert_eq!(
+            read_install_header(&bak).unwrap().unwrap().install_id,
+            "id-2"
+        );
     }
 
     #[test]

@@ -148,6 +148,12 @@ fn is_image_name(file_name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn reached_disk(saved: &Result<(), VaultError>) -> bool {
+    saved
+        .as_ref()
+        .map_or_else(VaultError::after_commit, |()| true)
+}
+
 fn text_of(bytes: Vec<u8>) -> Result<String, CoreError> {
     String::from_utf8(bytes).map_err(|_| "io_error".into())
 }
@@ -176,10 +182,7 @@ impl Core {
             return Ok(out);
         }
         let saved = next.save();
-        if saved
-            .as_ref()
-            .map_or_else(VaultError::after_commit, |()| true)
-        {
+        if reached_disk(&saved) {
             state.vault = Some(next);
         }
         saved.map_err(map_vault_err)?;
@@ -223,14 +226,17 @@ impl Core {
         if master_password.chars().count() < MIN_PASSWORD_LEN {
             return Err("password_too_short".into());
         }
-        let install = self.install_state()?;
         let mut state = self.lock_state()?;
-        let vault = Vault::create_with_install(&self.vault_path, &master_password, Some(install))
+        let install = self.resolve_install(&mut state)?;
+        let vault = Vault::new_unsaved(&self.vault_path, &master_password, Some(install))
             .map_err(map_vault_err)?;
-        state.vault = Some(vault);
-        state.unlock_generation += 1;
-        state.last_activity = Some(Instant::now());
-        Ok(())
+        let saved = vault.save();
+        if reached_disk(&saved) {
+            state.vault = Some(vault);
+            state.unlock_generation += 1;
+            state.last_activity = Some(Instant::now());
+        }
+        saved.map_err(map_vault_err)
     }
 
     pub fn vault_unlock(&self, master_password: String) -> Result<(), CoreError> {
@@ -506,7 +512,7 @@ impl Core {
         folder_id: Option<String>,
     ) -> Result<u32, CoreError> {
         self.edit(|vault| {
-            let ids: Vec<Uuid> = ids.iter().filter_map(|id| parse_id(id).ok()).collect();
+            let ids = parse_ids(ids)?;
             let folder_id = folder_id.as_deref().map(parse_id).transpose()?;
             let changed = vault.bulk_set_folder(&ids, folder_id);
             Ok((changed as u32, changed > 0))
@@ -515,7 +521,7 @@ impl Core {
 
     pub fn credentials_bulk_delete(&self, ids: Vec<String>) -> Result<u32, CoreError> {
         self.edit(|vault| {
-            let ids: Vec<Uuid> = ids.iter().filter_map(|id| parse_id(id).ok()).collect();
+            let ids = parse_ids(ids)?;
             let changed = vault.bulk_remove_credentials(&ids);
             Ok((changed as u32, changed > 0))
         })
@@ -809,36 +815,43 @@ impl Core {
 
     pub fn install_state(&self) -> Result<InstallState, CoreError> {
         let mut state = self.lock_state()?;
-        if let Some(cached) = state.install.as_ref() {
-            return Ok(cached.clone());
-        }
-
-        let resolved = match crate::vault::read_install_header(&self.vault_path)
-            .filter(|s| !s.install_id.trim().is_empty())
-        {
-            Some(stored) => stored,
-            None => {
-                let created = InstallState {
-                    install_id: Uuid::new_v4().to_string(),
-                    ..InstallState::default()
-                };
-                if self.vault_path.exists() {
-                    let _ = crate::vault::write_install_header(&self.vault_path, &created);
-                }
-                created
-            }
-        };
-        state.install = Some(resolved.clone());
-        Ok(resolved)
+        self.resolve_install(&mut state)
     }
 
     pub fn update_install_state(&self, next: InstallState) -> Result<(), CoreError> {
         let mut state = self.lock_state()?;
-        if self.vault_path.exists() {
-            let _ = crate::vault::write_install_header(&self.vault_path, &next);
+        self.store_install(&mut state, next)
+    }
+
+    fn resolve_install(&self, state: &mut State) -> Result<InstallState, CoreError> {
+        if let Some(cached) = state.install.as_ref() {
+            return Ok(cached.clone());
         }
-        state.install = Some(next);
-        Ok(())
+        let stored = crate::vault::read_install_header(&self.vault_path)
+            .map_err(map_vault_err)?
+            .filter(|s| !s.install_id.trim().is_empty());
+        if let Some(stored) = stored {
+            state.install = Some(stored.clone());
+            return Ok(stored);
+        }
+        let created = InstallState {
+            install_id: Uuid::new_v4().to_string(),
+            ..InstallState::default()
+        };
+        self.store_install(state, created.clone())?;
+        Ok(created)
+    }
+
+    fn store_install(&self, state: &mut State, next: InstallState) -> Result<(), CoreError> {
+        let written = if self.vault_path.exists() {
+            crate::vault::write_install_header(&self.vault_path, &next)
+        } else {
+            Ok(())
+        };
+        if reached_disk(&written) {
+            state.install = Some(next);
+        }
+        written.map_err(map_vault_err)
     }
 
     pub fn update_base(&self) -> String {
@@ -1767,6 +1780,93 @@ mod tests {
     }
 
     #[test]
+    fn a_create_that_failed_before_the_vault_file_leaves_no_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        for (file, step) in save_faults::EVERY_STEP {
+            if save_faults::passed_commit_point(file, step) {
+                continue;
+            }
+            save_faults::fail_once_at(file, step);
+            assert_eq!(code(core.vault_create(password())), "io_error");
+            assert!(!core.vault_status().unwrap().exists, "{file:?} {step:?}");
+            assert!(!core.vault_status().unwrap().unlocked, "{file:?} {step:?}");
+        }
+        core.vault_create(password()).unwrap();
+        assert!(core.vault_status().unwrap().unlocked);
+    }
+
+    #[test]
+    fn a_create_that_reached_the_vault_file_is_unlocked_with_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        let password = password();
+        let generation = core.unlock_generation().unwrap();
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
+        assert_eq!(code(core.vault_create(password.clone())), "io_error");
+        assert!(core.vault_status().unwrap().unlocked);
+        assert_eq!(core.unlock_generation().unwrap(), generation + 1);
+        core.credential_add(input("After", &secret())).unwrap();
+
+        core.vault_lock().unwrap();
+        core.vault_unlock(password).unwrap();
+        assert_eq!(labels(&core), ["After"]);
+    }
+
+    #[test]
+    fn a_failed_install_write_is_reported_and_keeps_the_stored_state() {
+        let (dir, core, _password) = unlocked_core();
+        let first = core.install_state().unwrap();
+        for (file, step) in save_faults::EVERY_STEP {
+            if save_faults::passed_commit_point(file, step) {
+                continue;
+            }
+            let mut next = first.clone();
+            next.exe_dir = Uuid::new_v4().to_string();
+            save_faults::fail_once_at(file, step);
+            assert_eq!(
+                code(core.update_install_state(next)),
+                "io_error",
+                "{file:?} {step:?}"
+            );
+            assert_eq!(core.install_state().unwrap(), first, "{file:?} {step:?}");
+            assert_eq!(
+                core_in(dir.path()).install_state().unwrap(),
+                first,
+                "{file:?} {step:?}"
+            );
+        }
+
+        let mut next = first.clone();
+        next.exe_dir = Uuid::new_v4().to_string();
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
+        assert_eq!(code(core.update_install_state(next.clone())), "io_error");
+        assert_eq!(core.install_state().unwrap(), next);
+        assert_eq!(core_in(dir.path()).install_state().unwrap(), next);
+    }
+
+    #[test]
+    fn a_new_install_id_is_kept_only_once_written() {
+        let dir = tempfile::tempdir().unwrap();
+        Vault::create(dir.path().join("shesh.vault"), &password()).unwrap();
+        let core = core_in(dir.path());
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+        assert_eq!(code(core.install_state()), "io_error");
+
+        let made = core.install_state().unwrap();
+        assert_eq!(core_in(dir.path()).install_state().unwrap(), made);
+    }
+
+    #[test]
+    fn an_unreadable_vault_file_is_an_error_not_a_new_install() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("shesh.vault")).unwrap();
+        let core = core_in(dir.path());
+        assert_eq!(code(core.install_state()), "io_error");
+        assert_eq!(code(core.install_state()), "io_error");
+    }
+
+    #[test]
     fn local_edits_round_trip_through_the_core() {
         let (_dir, core, password) = unlocked_core();
         let folder = core.folder_add("  Work ".into()).unwrap();
@@ -1812,11 +1912,15 @@ mod tests {
             "not_found"
         );
         assert_eq!(
-            core.credentials_bulk_folder(
+            code(core.credentials_bulk_folder(
                 vec![second.clone(), "not-an-id".into()],
                 Some(folder.clone())
-            )
-            .unwrap(),
+            )),
+            "not_found"
+        );
+        assert_eq!(
+            core.credentials_bulk_folder(vec![second.clone()], Some(folder.clone()))
+                .unwrap(),
             1
         );
         assert_eq!(
@@ -1837,6 +1941,11 @@ mod tests {
         assert_eq!(github.folder_ids, vec![folder.clone()]);
 
         core.folder_delete(folder).unwrap();
+        assert_eq!(
+            code(core.credentials_bulk_delete(vec![second.clone(), "not-an-id".into()])),
+            "not_found"
+        );
+        assert_eq!(core.list_data().unwrap().credentials.len(), 2);
         assert_eq!(core.credentials_bulk_delete(vec![second]).unwrap(), 1);
         core.credential_delete(first.clone()).unwrap();
         assert_eq!(code(core.credential_delete(first)), "not_found");
@@ -2001,7 +2110,9 @@ mod tests {
         assert_eq!(core.install_state().unwrap(), first);
 
         core.vault_create(password()).unwrap();
-        let header = crate::vault::read_install_header(&dir.path().join("shesh.vault")).unwrap();
+        let header = crate::vault::read_install_header(&dir.path().join("shesh.vault"))
+            .unwrap()
+            .unwrap();
         assert_eq!(header, first);
 
         let mut next = first.clone();
@@ -2016,10 +2127,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shesh.vault");
         Vault::create(&path, &password()).unwrap();
-        assert!(crate::vault::read_install_header(&path).is_none());
+        assert!(crate::vault::read_install_header(&path).unwrap().is_none());
 
         let made = core_in(dir.path()).install_state().unwrap();
-        assert_eq!(crate::vault::read_install_header(&path).unwrap(), made);
+        assert_eq!(
+            crate::vault::read_install_header(&path).unwrap().unwrap(),
+            made
+        );
         assert_eq!(core_in(dir.path()).install_state().unwrap(), made);
     }
 
