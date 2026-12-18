@@ -107,6 +107,62 @@ fn the_config_is_fetched_through_the_apps_http_client() {
 }
 
 #[test]
+fn a_link_starts_and_polls_through_the_apps_http_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_in(&dir);
+    core.vault_create(random_password()).unwrap();
+    let token = random_password();
+    let http = FakeHttp::answering(Ok(HttpResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: format!(r#"{{"token":"{token}"}}"#).into_bytes(),
+    }));
+
+    let started = core
+        .link_start(http.clone(), Some("https://shesh.example.test".to_string()))
+        .unwrap();
+    let polled = core.link_poll(http.clone()).unwrap();
+
+    assert_eq!(
+        started.connect_url,
+        format!("https://shesh.example.test/connect/android?token={token}")
+    );
+    assert!(!polled.connected);
+    assert_eq!(core.link_finalize().unwrap_err().code(), "no_pending_link");
+    let sent = http.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[0].url,
+        "https://shesh.example.test/api/auth/android/init"
+    );
+    assert_eq!(
+        sent[1].url,
+        "https://shesh.example.test/api/auth/android/check"
+    );
+}
+
+#[test]
+fn account_calls_without_a_link_send_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_in(&dir);
+    core.vault_create(random_password()).unwrap();
+    let http = FakeHttp::answering(Err(HttpError::Unreachable));
+
+    assert_eq!(
+        core.sync_now(http.clone(), true).unwrap_err().code(),
+        "not_linked"
+    );
+    assert_eq!(
+        core.account_info(http.clone()).unwrap_err().code(),
+        "not_linked"
+    );
+    assert!(!core.heartbeat_tick(http.clone()));
+    assert!(!core.link_status().unwrap().linked);
+    assert_eq!(core.take_account_unlinked().unwrap(), None);
+    assert!(http.sent().is_empty());
+}
+
+#[test]
 fn a_cancelled_request_returns_the_cancelled_code() {
     let dir = tempfile::tempdir().unwrap();
     let core = core_in(&dir);

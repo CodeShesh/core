@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use shesh_core::dto::{
-    AutolockDto, CodeDto, ConfigDto, CredentialInput, CredentialPatch, DataDto, ExportDto,
-    ImportItemDto, ImportResultDto, OtpauthFieldsDto, PolicyStatusDto, StatusDto,
+    AccountUnlinkedDto, AutolockDto, CodeDto, ConfigDto, CredentialInput, CredentialPatch, DataDto,
+    ExportDto, ImportItemDto, ImportResultDto, LinkDisconnectedDto, LinkPollDto, LinkStartDto,
+    LinkStatusDto, OtpauthFieldsDto, PolicyStatusDto, StatusDto, SyncReport,
 };
 use shesh_core::install::InstallState;
 use shesh_core::{CoreError, HostConfig, Http, Reauth};
@@ -178,6 +179,78 @@ impl Core {
 
     pub fn fetch_config(&self, http: Arc<dyn Http>) -> Result<ConfigDto, CoreError> {
         self.0.fetch_config(http.as_ref())
+    }
+
+    pub fn link_start(
+        &self,
+        http: Arc<dyn Http>,
+        server_url: Option<String>,
+    ) -> Result<LinkStartDto, CoreError> {
+        self.0.link_start(http.as_ref(), server_url)
+    }
+
+    pub fn link_poll(&self, http: Arc<dyn Http>) -> Result<LinkPollDto, CoreError> {
+        self.0.link_poll(http.as_ref())
+    }
+
+    pub fn link_finalize(&self) -> Result<LinkStatusDto, CoreError> {
+        self.0.link_finalize()
+    }
+
+    pub fn link_status(&self) -> Result<LinkStatusDto, CoreError> {
+        self.0.link_status()
+    }
+
+    pub fn link_disconnect(&self, http: Arc<dyn Http>) -> Result<LinkDisconnectedDto, CoreError> {
+        self.0.link_disconnect(http.as_ref())
+    }
+
+    pub fn take_account_unlinked(&self) -> Result<Option<AccountUnlinkedDto>, CoreError> {
+        self.0.take_account_unlinked()
+    }
+
+    pub fn sync_now(&self, http: Arc<dyn Http>, forced: bool) -> Result<SyncReport, CoreError> {
+        self.0.sync_now(http.as_ref(), forced)
+    }
+
+    pub fn heartbeat_tick(&self, http: Arc<dyn Http>) -> bool {
+        self.0.heartbeat_tick(http.as_ref())
+    }
+
+    pub fn account_info(&self, http: Arc<dyn Http>) -> Result<String, CoreError> {
+        self.0.account_info(http.as_ref())
+    }
+
+    pub fn phones_list(&self, http: Arc<dyn Http>) -> Result<String, CoreError> {
+        self.0.phones_list(http.as_ref())
+    }
+
+    pub fn phone_update_pin(
+        &self,
+        http: Arc<dyn Http>,
+        id: String,
+        pin: String,
+        password: String,
+    ) -> Result<String, CoreError> {
+        self.0.phone_update_pin(http.as_ref(), id, pin, password)
+    }
+
+    pub fn phone_reveal_pin(
+        &self,
+        http: Arc<dyn Http>,
+        id: String,
+        password: String,
+    ) -> Result<String, CoreError> {
+        self.0.phone_reveal_pin(http.as_ref(), id, password)
+    }
+
+    pub fn phone_set_credentials(
+        &self,
+        http: Arc<dyn Http>,
+        id: String,
+        csv: Option<String>,
+    ) -> Result<String, CoreError> {
+        self.0.phone_set_credentials(http.as_ref(), id, csv)
     }
 }
 

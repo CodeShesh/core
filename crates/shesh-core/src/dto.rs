@@ -219,3 +219,67 @@ pub struct ConfigDto {
     #[serde(default)]
     pub from_server: String,
 }
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkStartDto {
+    pub token: String,
+    pub connect_url: String,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkPollDto {
+    pub connected: bool,
+    pub email: Option<String>,
+    pub language: Option<String>,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkStatusDto {
+    pub linked: bool,
+    pub email: Option<String>,
+    pub language: Option<String>,
+    pub server_url: Option<String>,
+    pub last_sync_at: Option<i64>,
+    pub needs_reauth: bool,
+    pub plan_max_credentials: Option<i64>,
+    pub credentials_used: u32,
+    pub offline: bool,
+    pub next_retry_at: u64,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkDisconnectedDto {
+    pub server_unreachable: bool,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccountUnlinkedDto {
+    pub credentials_removed: u32,
+    pub folders_removed: u32,
+    pub credentials_kept: u32,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SyncReport {
+    pub pulled: u32,
+    pub pushed: u32,
+    pub deleted: u32,
+    pub errors: Vec<String>,
+    pub skipped: bool,
+    pub offline: bool,
+}
+
+impl SyncReport {
+    pub(crate) fn skipped() -> Self {
+        SyncReport {
+            skipped: true,
+            ..Default::default()
+        }
+    }
+}
