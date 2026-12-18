@@ -183,6 +183,7 @@ enum Restriction {
     Unlinked,
     Denied,
     OrgRevoked(Vec<String>),
+    OrgWithdrawn(sync::OrgWithdrawal),
     OrgUnverified,
 }
 
@@ -199,6 +200,9 @@ impl Restriction {
             Restriction::OrgRevoked(kept) => {
                 sync::wipe_org_material(vault.data_mut(), now, kept);
                 vault.set_org_access(Some(sync::ORG_ACCESS_REVOKED.to_string()), None, false);
+            }
+            Restriction::OrgWithdrawn(withdrawal) => {
+                sync::wipe_withdrawn_org_material(vault.data_mut(), now, withdrawal);
             }
             Restriction::OrgUnverified => {
                 vault.set_org_access(None, None, false);
@@ -798,7 +802,7 @@ impl Core {
             expected_user_id,
             user_id: None,
         }));
-        commit(&mut state, next)?;
+        commit_then(&mut state, next, State::bump_link_epoch)?;
 
         Ok(LinkStartDto { token, connect_url })
     }
@@ -1130,12 +1134,10 @@ impl Core {
         {
             let mut state = op.current_state()?;
             let mut next = state.vault.as_ref().ok_or("locked")?.clone();
-            sync::wipe_account_data(next.data_mut(), now_unix() as i64);
-            commit_then(&mut state, next, |state| {
-                state.update_base = None;
-                state.needs_reauth = false;
-                state.bump_link_epoch();
-            })?;
+            Restriction::Unlinked.apply(&mut next, now_unix() as i64);
+            state.update_base = None;
+            state.needs_reauth = false;
+            commit_restricted(&mut state, Restriction::Unlinked, next)?;
         }
         Ok(LinkDisconnectedDto { server_unreachable })
     }
@@ -1338,9 +1340,17 @@ impl Core {
                 op.rebase(&state);
             }
 
+            let before_merge = v.clone();
             let pull_stats = sync::merge_pull(v.data_mut(), &pull, now, last_sync_at);
             report.pulled = pull_stats.pulled as u32;
             report.deleted += pull_stats.deleted as u32;
+            if let Some(withdrawal) = sync::OrgWithdrawal::between(before_merge.data(), v.data()) {
+                let restriction = Restriction::OrgWithdrawn(withdrawal);
+                let mut trimmed = before_merge;
+                restriction.apply(&mut trimmed, now);
+                commit_restricted(&mut state, restriction, trimmed)?;
+                op.rebase(&state);
+            }
             v.set_client_policy(next_policy);
             v.set_org_access(
                 pull.org_access.clone(),
@@ -1410,11 +1420,12 @@ impl Core {
         };
 
         let mut cancelled = false;
+        let mut relink = false;
         let mut folder_ids_resolved: Vec<(uuid::Uuid, String)> = Vec::new();
         let mut folder_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut folder_names_sent: Vec<(uuid::Uuid, String)> = Vec::new();
         for job in folder_jobs {
-            if cancelled {
+            if cancelled || relink {
                 break;
             }
             match job {
@@ -1437,6 +1448,12 @@ impl Core {
                             }
                         }
                         Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
+                        Err(HttpErr::TransportKeyRequired) => {
+                            report
+                                .errors
+                                .push(require_relink(&mut *op.current_state()?));
+                            relink = true;
+                        }
                         Err(HttpErr::Cancelled) => cancelled = true,
                         Err(HttpErr::Transport) => {
                             report.offline = true;
@@ -1465,6 +1482,12 @@ impl Core {
                             report.pushed += 1;
                         }
                         Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
+                        Err(HttpErr::TransportKeyRequired) => {
+                            report
+                                .errors
+                                .push(require_relink(&mut *op.current_state()?));
+                            relink = true;
+                        }
                         Err(HttpErr::Cancelled) => cancelled = true,
                         Err(HttpErr::Transport) => {
                             report.offline = true;
@@ -1491,6 +1514,12 @@ impl Core {
                             report.pushed += 1;
                         }
                         Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
+                        Err(HttpErr::TransportKeyRequired) => {
+                            report
+                                .errors
+                                .push(require_relink(&mut *op.current_state()?));
+                            relink = true;
+                        }
                         Err(HttpErr::Cancelled) => cancelled = true,
                         Err(HttpErr::Transport) => {
                             report.offline = true;
@@ -1593,7 +1622,7 @@ impl Core {
         let mut cred_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut cred_groups_sent: Vec<(Credential, PendingEdits)> = Vec::new();
         for job in cred_jobs {
-            if cancelled {
+            if cancelled || relink {
                 break;
             }
             match job {
@@ -1644,6 +1673,12 @@ impl Core {
                             }
                         }
                         Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
+                        Err(HttpErr::TransportKeyRequired) => {
+                            report
+                                .errors
+                                .push(require_relink(&mut *op.current_state()?));
+                            relink = true;
+                        }
                         Err(HttpErr::Cancelled) => cancelled = true,
                         Err(HttpErr::Transport) => {
                             report.offline = true;
@@ -1671,7 +1706,7 @@ impl Core {
                         ),
                     ];
                     for (method, path, body) in calls {
-                        if cancelled {
+                        if cancelled || relink {
                             break;
                         }
                         let Some(body) = body else { continue };
@@ -1694,6 +1729,12 @@ impl Core {
                                 report.pushed += 1;
                             }
                             Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
+                            Err(HttpErr::TransportKeyRequired) => {
+                                report
+                                    .errors
+                                    .push(require_relink(&mut *op.current_state()?));
+                                relink = true;
+                            }
                             Err(HttpErr::Cancelled) => cancelled = true,
                             Err(HttpErr::Transport) => {
                                 report.offline = true;
@@ -1724,6 +1765,12 @@ impl Core {
                             report.pushed += 1;
                         }
                         Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
+                        Err(HttpErr::TransportKeyRequired) => {
+                            report
+                                .errors
+                                .push(require_relink(&mut *op.current_state()?));
+                            relink = true;
+                        }
                         Err(HttpErr::Cancelled) => cancelled = true,
                         Err(HttpErr::Transport) => {
                             report.offline = true;
@@ -1735,7 +1782,7 @@ impl Core {
             }
         }
 
-        let me = if cancelled {
+        let me = if cancelled || relink {
             None
         } else {
             match api_get_json::<serde_json::Value>(&client, &server, ME_ROUTE, &token, &tp) {
@@ -1743,6 +1790,12 @@ impl Core {
                 Err(HttpErr::Unlinked) => return self.sync_unlinked(&op),
                 Err(HttpErr::Cancelled) => {
                     cancelled = true;
+                    None
+                }
+                Err(HttpErr::TransportKeyRequired) => {
+                    report
+                        .errors
+                        .push(require_relink(&mut *op.current_state()?));
                     None
                 }
                 Err(_) => None,
@@ -3447,6 +3500,31 @@ mod tests {
     }
 
     #[test]
+    fn a_disconnect_whose_save_failed_is_applied_and_held_until_a_save_succeeds() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Local");
+        account
+            .core
+            .edit(|v| {
+                v.add_credential(credential("Synced", Some(random_id()), false));
+                Ok(((), true))
+            })
+            .unwrap();
+        let http = FakeHttp::answering(|_| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            Err(HttpError::Unreachable)
+        });
+
+        assert_eq!(code(account.core.link_disconnect(&http)), "io_error");
+
+        assert_eq!(labels(&account.core), ["Local"]);
+        assert_eq!(account.core.update_base(), DEFAULT_SERVER_URL);
+        held_across_a_lock_until_a_save_succeeds(&account, |core| {
+            !core.link_status().unwrap().linked && labels(core) == ["Local"]
+        });
+    }
+
+    #[test]
     fn a_cancelled_run_after_a_failure_keeps_the_offline_backoff() {
         let account = linked(ClientKind::Desktop);
         let offline = FakeHttp::answering(|_| Err(HttpError::Unreachable));
@@ -4396,6 +4474,44 @@ mod tests {
     }
 
     #[test]
+    fn a_sync_that_started_while_the_link_start_waited_for_init_is_skipped() {
+        let account = linked(ClientKind::Desktop);
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let core = Arc::clone(&account.core);
+        let sync = std::thread::spawn(move || {
+            begin_rx.recv().unwrap();
+            let started_tx = Mutex::new(started_tx);
+            let release_rx = Mutex::new(release_rx);
+            let http = FakeHttp::answering(move |_| {
+                let _ = started_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
+            });
+            core.sync_now(&http, true)
+        });
+        let token = random_id();
+        let begin_tx = Mutex::new(begin_tx);
+        let started_rx = Mutex::new(started_rx);
+        let init = FakeHttp::answering(move |_| {
+            begin_tx.lock().unwrap().send(()).unwrap();
+            started_rx.lock().unwrap().recv().unwrap();
+            Ok(plain(200, &json!({ "token": token }).to_string()))
+        });
+
+        account.core.link_start(&init, Some(SERVER.into())).unwrap();
+        release_tx.send(()).unwrap();
+        drop(release_tx);
+        let report = sync.join().unwrap();
+
+        assert!(report.as_ref().is_ok_and(|r| r.skipped), "{report:?}");
+        assert!(account.core.pending_link().unwrap().is_some());
+        assert!(account.core.link_status().unwrap().linked);
+        assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+    }
+
+    #[test]
     fn a_replaced_device_key_asks_for_a_relink_without_refreshing_or_wiping() {
         for kind in [ClientKind::Desktop, ClientKind::Android] {
             let account = linked(kind);
@@ -4446,6 +4562,57 @@ mod tests {
             );
             assert!(!account.core.link_status().unwrap().linked);
             assert_eq!(labels(&account.core), ["Local"]);
+        }
+    }
+
+    #[test]
+    fn a_replaced_device_key_in_the_middle_of_a_run_stops_it_and_keeps_the_codes() {
+        for stage in ["folder", "create", "edit", "edit second step", "me"] {
+            let account = linked(ClientKind::Desktop);
+            let kind = account.wire.kind;
+            let synced_id = random_id();
+            account.core.folder_add("Work".into()).unwrap();
+            add_local(&account.core, "Local");
+            account
+                .core
+                .edit(|v| {
+                    let mut edited = credential("Synced", Some(synced_id.clone()), false);
+                    edited.pending.identity = true;
+                    edited.pending.totp = true;
+                    v.add_credential(edited);
+                    Ok(((), true))
+                })
+                .unwrap();
+            let stopping = match stage {
+                "folder" => format!("POST {FOLDERS_ROUTE}"),
+                "create" => format!("POST {CREDENTIALS_ROUTE}"),
+                "edit" => format!("PUT {CREDENTIALS_ROUTE}/{synced_id}"),
+                "edit second step" => format!("POST {CREDENTIALS_ROUTE}/{synced_id}/rotate"),
+                _ => format!("GET {ME_ROUTE}"),
+            };
+            let wire = account.wire.clone();
+            let stale = json!({ "detail": kind.replaced_key_code() }).to_string();
+            let stop_at = stopping.clone();
+            let http = FakeHttp::answering(move |req| {
+                if line(req) == stop_at {
+                    return Ok(plain(401, &stale));
+                }
+                let body = if path_of(req) == kind.sync_route() {
+                    pull_body(vec![server_credential(&synced_id, "Synced before")])
+                } else {
+                    json!({ "id": random_id() })
+                };
+                Ok(wire.sealed(req, 200, &body))
+            });
+
+            let report = account.core.sync_now(&http, true).unwrap();
+
+            assert_eq!(report.errors, ["reauth_required"], "{stage}");
+            assert_eq!(http.sent().last().map(line), Some(stopping), "{stage}");
+            assert!(needs_reauth(&account.core), "{stage}");
+            assert!(account.core.link_status().unwrap().linked, "{stage}");
+            assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+            assert_eq!(labels(&account.core), ["Local", "Synced"], "{stage}");
         }
     }
 
@@ -5345,6 +5512,85 @@ mod tests {
                 held_across_a_lock_until_a_save_succeeds(&account, |core| !shared_visible(core));
             }
         }
+    }
+
+    #[test]
+    fn a_shared_code_and_collection_removed_by_a_pull_whose_save_failed_are_held_until_a_save_succeeds(
+    ) {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            let other_shared = random_id();
+            let other_collection = random_id();
+            let with_other = |mut body: Value| {
+                let mut shared = server_credential(&other_shared, "Other shared");
+                shared["is_shared"] = json!(true);
+                shared["collection_ids"] = json!([other_collection]);
+                body["credentials"].as_array_mut().unwrap().push(shared);
+                body["collections"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({ "id": other_collection, "name": "Other team" }));
+                body
+            };
+            synced(&account, with_other(server.granting(&account)));
+            let mut removal = with_other(server.granting(&account));
+            removal["credentials"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|c| c["id"] != json!(server.shared_id));
+            removal["collections"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|c| c["id"] != json!(server.collection_id));
+
+            assert_eq!(
+                code(sync_answering(&account, removal, json!({}), true)),
+                "io_error",
+                "names org: {names_org}"
+            );
+
+            held_across_a_lock_until_a_save_succeeds(&account, |core| {
+                with_vault(core, |v| {
+                    let shared: Vec<Option<String>> = v
+                        .list_credentials()
+                        .iter()
+                        .filter(|c| c.is_shared)
+                        .map(|c| c.server_id.clone())
+                        .collect();
+                    let collections: Vec<String> =
+                        v.org_collections().iter().map(|c| c.id.clone()).collect();
+                    shared == [Some(other_shared.clone())]
+                        && collections == [other_collection.clone()]
+                }) && shared_visible(core)
+            });
+        }
+    }
+
+    #[test]
+    fn a_withheld_shared_code_is_not_removed_by_a_pull_whose_save_failed() {
+        let (account, server) = org_linked(true);
+        synced(&account, server.granting(&account));
+        let mut withheld = server.granting(&account);
+        withheld["credentials"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c["id"] != json!(server.shared_id));
+        withheld["withheld_ids"] = json!([server.shared_id]);
+
+        assert_eq!(
+            code(sync_answering(&account, withheld, json!({}), true)),
+            "io_error"
+        );
+
+        assert!(holds_shared_codes(&account.core));
+        assert!(account
+            .core
+            .lock_state()
+            .unwrap()
+            .pending_restrictions
+            .is_empty());
+        relock(&account.core, &account.password);
+        assert!(holds_shared_codes(&account.core));
     }
 
     #[test]

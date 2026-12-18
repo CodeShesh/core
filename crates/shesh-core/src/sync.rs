@@ -912,6 +912,73 @@ pub fn wipe_org_material(data: &mut VaultData, now: i64, kept_ids: &[String]) ->
     stats
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrgWithdrawal {
+    pub credentials: Vec<String>,
+    pub collections: Vec<String>,
+}
+
+impl OrgWithdrawal {
+    pub fn between(before: &VaultData, after: &VaultData) -> Option<OrgWithdrawal> {
+        let kept_credentials: HashSet<&str> = after
+            .credentials
+            .iter()
+            .filter_map(|c| c.server_id.as_deref())
+            .collect();
+        let kept_collections: HashSet<&str> = after
+            .org_collections
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        let withdrawal = OrgWithdrawal {
+            credentials: before
+                .credentials
+                .iter()
+                .filter(|c| c.is_shared)
+                .filter_map(|c| c.server_id.clone())
+                .filter(|sid| !kept_credentials.contains(sid.as_str()))
+                .collect(),
+            collections: before
+                .org_collections
+                .iter()
+                .map(|c| c.id.clone())
+                .filter(|id| !kept_collections.contains(id.as_str()))
+                .collect(),
+        };
+        (!withdrawal.credentials.is_empty() || !withdrawal.collections.is_empty())
+            .then_some(withdrawal)
+    }
+}
+
+pub fn wipe_withdrawn_org_material(
+    data: &mut VaultData,
+    now: i64,
+    withdrawal: &OrgWithdrawal,
+) -> OrgWipe {
+    let mut stats = OrgWipe::default();
+
+    let before = data.credentials.len();
+    data.credentials.retain(|c| {
+        !c.is_shared
+            || !matches!(c.server_id.as_deref(), Some(sid) if withdrawal.credentials.iter().any(|w| w == sid))
+    });
+    stats.credentials_removed = before - data.credentials.len();
+
+    let before = data.org_collections.len();
+    data.org_collections
+        .retain(|c| !withdrawal.collections.contains(&c.id));
+    stats.collections_removed = before - data.org_collections.len();
+    for c in data.credentials.iter_mut() {
+        c.collection_ids
+            .retain(|id| !withdrawal.collections.contains(id));
+    }
+
+    if stats.credentials_removed > 0 || stats.collections_removed > 0 {
+        data.meta.last_modified = now;
+    }
+    stats
+}
+
 pub fn revoked_org_grant(resp: &SyncPullResponse) -> Option<Vec<String>> {
     if !org_access_is_revoked(resp.org_access.as_deref()) {
         return None;
