@@ -213,6 +213,12 @@ pub struct Meta {
     pub server_denied: bool,
     #[serde(default)]
     pub pending_link: Option<PendingLink>,
+    #[serde(default)]
+    pub org_access: Option<String>,
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub policy_in_last_answer: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,6 +241,22 @@ pub struct PendingLink {
     pub expected_user_id: Option<String>,
     #[serde(default)]
     pub user_id: Option<String>,
+}
+
+pub fn grants_org_access(
+    policy: Option<&crate::policy::StoredClientPolicy>,
+    org_access: Option<&str>,
+    organization_id: Option<&str>,
+    policy_in_last_answer: bool,
+) -> bool {
+    let Some(payload) = crate::policy::valid_payload(policy) else {
+        return false;
+    };
+    org_access == Some(crate::policy::ORG_ACCESS_ACTIVE)
+        && match organization_id {
+            Some(org_id) => payload.org_id == org_id,
+            None => policy_in_last_answer,
+        }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -614,6 +636,9 @@ impl Vault {
                 transport_server_public_key: None,
                 server_denied: false,
                 pending_link: None,
+                org_access: None,
+                organization_id: None,
+                policy_in_last_answer: false,
             },
         };
 
@@ -1042,6 +1067,32 @@ impl Vault {
         )
     }
 
+    pub fn org_access_granted(&self) -> bool {
+        let meta = &self.data.meta;
+        grants_org_access(
+            self.client_policy(),
+            meta.org_access.as_deref(),
+            meta.organization_id.as_deref(),
+            meta.policy_in_last_answer,
+        )
+    }
+
+    pub fn org_material_usable(&self, now: i64) -> bool {
+        self.org_access_granted() && !self.codes_locked(now)
+    }
+
+    pub fn set_org_access(
+        &mut self,
+        org_access: Option<String>,
+        organization_id: Option<String>,
+        policy_in_last_answer: bool,
+    ) {
+        self.data.meta.org_access = org_access;
+        self.data.meta.organization_id = organization_id;
+        self.data.meta.policy_in_last_answer = policy_in_last_answer;
+        self.touch(now_unix());
+    }
+
     pub fn autolock_minutes(&self) -> i64 {
         crate::policy::effective_autolock(self.client_policy(), self.data.meta.autolock_minutes)
     }
@@ -1101,6 +1152,9 @@ impl Vault {
         self.data.meta.transport_private_key = None;
         self.data.meta.transport_public_key = None;
         self.data.meta.transport_server_public_key = None;
+        self.data.meta.org_access = None;
+        self.data.meta.organization_id = None;
+        self.data.meta.policy_in_last_answer = false;
         self.touch(now_unix());
     }
 

@@ -31,6 +31,8 @@ pub(crate) const SERVER_CHECK_ERR: &str = "server_check_required_by_org";
 
 const CONFIG_FETCH_ERR: &str = "config_fetch_failed";
 
+const SHARED_CODE_UNAVAILABLE_ERR: &str = "shared_code_unavailable";
+
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 #[derive(Clone, PartialEq, Eq)]
 pub enum Reauth {
@@ -147,6 +149,27 @@ pub(crate) fn credential_quota_left(vault: &Vault) -> Option<usize> {
         vault.list_credentials().len(),
         vault.plan_max_credentials(),
     )
+}
+
+fn usable_credentials(vault: &Vault, now: u64) -> Vec<&Credential> {
+    let org_usable = vault.org_material_usable(now as i64);
+    vault
+        .list_credentials()
+        .into_iter()
+        .filter(|c| org_usable || !c.is_shared)
+        .collect()
+}
+
+fn usable_credential<'a>(
+    vault: &'a Vault,
+    id: &str,
+    now: u64,
+) -> Result<&'a Credential, CoreError> {
+    let c = vault.get_credential(parse_id(id)?).ok_or("not_found")?;
+    if c.is_shared && !vault.org_material_usable(now as i64) {
+        return Err(SHARED_CODE_UNAVAILABLE_ERR.into());
+    }
+    Ok(c)
 }
 
 fn autolock_dto(vault: &Vault) -> AutolockDto {
@@ -311,8 +334,8 @@ impl Core {
             });
         }
 
-        let credentials = vault
-            .list_credentials()
+        let now = now_unix();
+        let credentials = usable_credentials(vault, now)
             .iter()
             .map(|c| CredentialDto::from_cred(c))
             .collect();
@@ -331,6 +354,7 @@ impl Core {
         let collections: Vec<CollectionDto> = vault
             .org_collections()
             .iter()
+            .filter(|_| vault.org_material_usable(now as i64))
             .map(|c| CollectionDto {
                 id: c.id.clone(),
                 name: c.name.clone(),
@@ -354,7 +378,7 @@ impl Core {
         }
 
         let mut out = Vec::new();
-        for c in vault.list_credentials() {
+        for c in usable_credentials(vault, now) {
             let code = totp::generate(&c.secret_base32, &c.algorithm, c.digits, c.period, now)
                 .unwrap_or_else(|_| "-".repeat(c.digits as usize));
             let next_code = totp::generate(
@@ -379,10 +403,11 @@ impl Core {
     pub fn code_for(&self, id: String, unix_time: u64) -> Result<String, CoreError> {
         let state = self.lock_state()?;
         let vault = state.vault.as_ref().ok_or("locked")?;
-        if vault.codes_locked(now_unix() as i64) {
+        let now = now_unix();
+        if vault.codes_locked(now as i64) {
             return Err(SERVER_CHECK_ERR.into());
         }
-        let c = vault.get_credential(parse_id(&id)?).ok_or("not_found")?;
+        let c = usable_credential(vault, &id, now)?;
         totp::generate(
             &c.secret_base32,
             &c.algorithm,
@@ -563,12 +588,12 @@ impl Core {
 
         self.check_reauth(&reauth)?;
 
-        if vault.codes_locked(now_unix() as i64) {
+        let now = now_unix();
+        if vault.codes_locked(now as i64) {
             return Err(SERVER_CHECK_ERR.into());
         }
 
-        let cred = vault.get_credential(parse_id(&id)?).ok_or("not_found")?;
-        Ok(cred.secret_base32.clone())
+        Ok(usable_credential(vault, &id, now)?.secret_base32.clone())
     }
 
     pub fn folder_add(&self, name: String) -> Result<String, CoreError> {
@@ -634,7 +659,7 @@ impl Core {
 
         self.check_reauth(&reauth)?;
 
-        let creds = vault.list_credentials();
+        let creds = usable_credentials(vault, now_unix());
         let content = match format.as_str() {
             "aegis-encrypted" => {
                 let password = export_password.unwrap_or_default();

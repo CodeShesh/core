@@ -122,6 +122,16 @@ fn b64url_decode(value: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+#[cfg(not(test))]
+fn trusted_keys() -> &'static [(&'static str, &'static str)] {
+    TRUSTED_POLICY_KEYS
+}
+
+#[cfg(test)]
+fn trusted_keys() -> &'static [(&'static str, &'static str)] {
+    test_trust::keys().unwrap_or(TRUSTED_POLICY_KEYS)
+}
+
 pub fn trusted_policy_key_ids() -> String {
     TRUSTED_POLICY_KEYS
         .iter()
@@ -209,13 +219,7 @@ pub fn verify_blob(
     known_user_id: Option<&str>,
     now: i64,
 ) -> Verdict {
-    verify_blob_with_keys(
-        client,
-        envelope_json,
-        TRUSTED_POLICY_KEYS,
-        known_user_id,
-        now,
-    )
+    verify_blob_with_keys(client, envelope_json, trusted_keys(), known_user_id, now)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +243,7 @@ pub fn apply_response(
 ) -> (Option<StoredClientPolicy>, ApplyOutcome) {
     apply_response_trusting(
         client,
-        TRUSTED_POLICY_KEYS,
+        trusted_keys(),
         stored,
         blob,
         org_access,
@@ -252,7 +256,7 @@ pub fn usable_stored_policy(
     stored: Option<StoredClientPolicy>,
     known_user_id: Option<&str>,
 ) -> Option<StoredClientPolicy> {
-    usable_stored(TRUSTED_POLICY_KEYS, stored, known_user_id)
+    usable_stored(trusted_keys(), stored, known_user_id)
 }
 
 fn usable_stored(
@@ -342,6 +346,12 @@ pub fn effective_policies(stored: Option<&StoredClientPolicy>) -> Option<Policie
         return Some(most_restrictive());
     }
     stored.payload.as_ref().map(|p| p.policies.clone())
+}
+
+pub fn valid_payload(stored: Option<&StoredClientPolicy>) -> Option<&PolicyPayload> {
+    stored
+        .filter(|s| !s.fail_closed)
+        .and_then(|s| s.payload.as_ref())
 }
 
 pub fn forbids_export(stored: Option<&StoredClientPolicy>) -> bool {
@@ -453,6 +463,81 @@ pub fn effective_autolock(stored: Option<&StoredClientPolicy>, minutes: Option<i
         minutes.unwrap_or(DEFAULT_AUTOLOCK_MINUTES),
         autolock_ceiling(stored),
     )
+}
+
+#[cfg(test)]
+pub(crate) mod test_trust {
+    use std::cell::Cell;
+
+    use data_encoding::{BASE64, BASE64URL_NOPAD};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    use crate::client::ClientKind;
+
+    type Keys = &'static [(&'static str, &'static str)];
+
+    thread_local! {
+        static TRUSTED: Cell<Option<Keys>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn keys() -> Option<Keys> {
+        TRUSTED.with(Cell::get)
+    }
+
+    pub(crate) struct PolicySigner {
+        key: SigningKey,
+        key_id: String,
+    }
+
+    impl PolicySigner {
+        pub(crate) fn trusted() -> PolicySigner {
+            let key = SigningKey::from_bytes(&rand::random());
+            let public = BASE64.encode(key.verifying_key().as_bytes());
+            let key_id = super::key_id_for_pubkey(&public).unwrap();
+            let pair: (&'static str, &'static str) = (
+                Box::leak(key_id.clone().into_boxed_str()),
+                Box::leak(public.into_boxed_str()),
+            );
+            let keys: Keys = Box::leak(Box::new([pair]));
+            TRUSTED.with(|trusted| trusted.set(Some(keys)));
+            PolicySigner { key, key_id }
+        }
+
+        pub(crate) fn envelope(
+            &self,
+            client: ClientKind,
+            org_id: &str,
+            subject_user_id: &str,
+            policies: serde_json::Value,
+            now: i64,
+        ) -> serde_json::Value {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "client": client.policy_client(),
+                "org_id": org_id,
+                "org_name": "Acme Ltd",
+                "policy_version": 1,
+                "subject_user_id": subject_user_id,
+                "issued_at": now,
+                "expires_at": now + 7 * 86_400,
+                "key_id": self.key_id,
+                "policies": policies,
+            }))
+            .unwrap();
+            serde_json::json!({
+                "format": 1,
+                "alg": "ed25519",
+                "key_id": self.key_id,
+                "payload": BASE64URL_NOPAD.encode(&payload),
+                "signature": BASE64URL_NOPAD.encode(&self.key.sign(&payload).to_bytes()),
+            })
+        }
+    }
+
+    impl Drop for PolicySigner {
+        fn drop(&mut self) {
+            TRUSTED.with(|trusted| trusted.set(None));
+        }
+    }
 }
 
 #[cfg(test)]

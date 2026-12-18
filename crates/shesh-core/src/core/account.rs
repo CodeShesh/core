@@ -15,6 +15,7 @@ use crate::dto::{
 };
 use crate::error::{map_vault_err, CoreError};
 use crate::http::{Http, HttpError, HttpHeader, HttpRequest, HttpResponse};
+use crate::policy::StoredClientPolicy;
 use crate::sync::{self, CredentialPush, FolderPush, NetGate, NetHealth, SyncPullResponse};
 use crate::vault::{reached_disk, Credential, PendingEdits, PendingLink, Vault};
 
@@ -182,6 +183,7 @@ enum Restriction {
     Unlinked,
     Denied,
     OrgRevoked(Vec<String>),
+    OrgUnverified,
 }
 
 impl Restriction {
@@ -196,6 +198,10 @@ impl Restriction {
             }
             Restriction::OrgRevoked(kept) => {
                 sync::wipe_org_material(vault.data_mut(), now, kept);
+                vault.set_org_access(Some(sync::ORG_ACCESS_REVOKED.to_string()), None, false);
+            }
+            Restriction::OrgUnverified => {
+                vault.set_org_access(None, None, false);
             }
         }
     }
@@ -1209,6 +1215,22 @@ impl Core {
         };
 
         let now = now_unix() as i64;
+        let policy_blob = pull
+            .policy
+            .as_ref()
+            .filter(|value| !value.is_null())
+            .and_then(|value| serde_json::to_string(value).ok());
+        let answered_policy = |stored: Option<StoredClientPolicy>, user_id: Option<&str>| {
+            let (policy, outcome) = crate::policy::apply_response(
+                self.host.client,
+                stored,
+                policy_blob.as_deref(),
+                pull.org_access.as_deref(),
+                user_id,
+                now,
+            );
+            (policy, outcome == crate::policy::ApplyOutcome::Accepted)
+        };
 
         let folder_jobs: Vec<FolderJob> = {
             let mut state = op.current_state()?;
@@ -1220,18 +1242,41 @@ impl Core {
                 return Ok(report);
             }
 
-            if let Some(kept) = sync::revoked_org_grant(&pull) {
-                let removed = sync::wipe_org_material(v.data_mut(), now, &kept);
-                report.deleted = removed.credentials_removed as u32;
-                if removed.credentials_removed + removed.collections_removed > 0 {
-                    commit_restricted(&mut state, Restriction::OrgRevoked(kept), v.clone())?;
-                    op.rebase(&state);
+            let (next_policy, policy_in_answer) = answered_policy(
+                v.client_policy().cloned(),
+                known_user_id(v.linked_user_id()),
+            );
+            let turned_off = v.org_access_granted()
+                && !crate::vault::grants_org_access(
+                    next_policy.as_ref(),
+                    pull.org_access.as_deref(),
+                    pull.organization_id.as_deref(),
+                    policy_in_answer,
+                );
+            let restriction = match sync::revoked_org_grant(&pull) {
+                Some(kept) => {
+                    let removed = sync::wipe_org_material(v.data_mut(), now, &kept);
+                    report.deleted = removed.credentials_removed as u32;
+                    let removed_any = removed.credentials_removed + removed.collections_removed > 0;
+                    (removed_any || turned_off).then_some(Restriction::OrgRevoked(kept))
                 }
+                None => turned_off.then_some(Restriction::OrgUnverified),
+            };
+            if let Some(restriction) = restriction {
+                restriction.apply(&mut v, now);
+                commit_restricted(&mut state, restriction, v.clone())?;
+                op.rebase(&state);
             }
 
             let pull_stats = sync::merge_pull(v.data_mut(), &pull, now, last_sync_at);
             report.pulled = pull_stats.pulled as u32;
             report.deleted += pull_stats.deleted as u32;
+            v.set_client_policy(next_policy);
+            v.set_org_access(
+                pull.org_access.clone(),
+                pull.organization_id.clone(),
+                policy_in_answer,
+            );
 
             let mut jobs = Vec::new();
             let folder_plan = sync::plan_folder_push(v.data());
@@ -1661,25 +1706,20 @@ impl Core {
                 if let Some(field) = me.get("plan_max_credentials") {
                     v.set_plan_max_credentials(field.as_i64());
                 }
+                let id_was_known = known_user_id(v.linked_user_id()).is_some();
                 remember_user_id(&mut v, &me);
-            }
-
-            let blob = pull.policy.as_ref().and_then(|value| {
-                if value.is_null() {
-                    None
-                } else {
-                    serde_json::to_string(value).ok()
+                let learned_id = known_user_id(v.linked_user_id()).map(String::from);
+                if let (false, Some(user_id)) = (id_was_known, learned_id) {
+                    let (checked, policy_in_answer) =
+                        answered_policy(v.client_policy().cloned(), Some(&user_id));
+                    v.set_client_policy(checked);
+                    v.set_org_access(
+                        pull.org_access.clone(),
+                        pull.organization_id.clone(),
+                        policy_in_answer,
+                    );
                 }
-            });
-            let (next_policy, _outcome) = crate::policy::apply_response(
-                self.host.client,
-                v.client_policy().cloned(),
-                blob.as_deref(),
-                pull.org_access.as_deref(),
-                v.linked_user_id(),
-                now,
-            );
-            v.set_client_policy(next_policy);
+            }
 
             v.set_last_sync_at(now);
             v.set_last_server_check(now);
@@ -1871,10 +1911,11 @@ mod tests {
     use super::*;
     use crate::client::ClientKind;
     use crate::core::tests::host_in;
+    use crate::core::Reauth;
     use crate::dto::CredentialInput;
     use crate::http::fake::{plain, FakeHttp};
     use crate::http::{HttpRequest, HttpResponse};
-    use crate::policy::StoredClientPolicy;
+    use crate::policy::test_trust::PolicySigner;
     use crate::transport::{
         generate_keypair, request_aad, response_aad, server_open_request, server_seal_response,
         NONCE_HEADER, SEALED_V1, TRANSPORT_HEADER,
@@ -4899,5 +4940,387 @@ mod tests {
             .unwrap();
 
         assert_eq!(stored_user_id(&account), None);
+    }
+
+    const SERVER_NAMES_THE_ORG: [bool; 2] = [true, false];
+
+    struct OrgServer {
+        signer: PolicySigner,
+        org_id: String,
+        own_id: String,
+        shared_id: String,
+        collection_id: String,
+        names_org: bool,
+    }
+
+    impl OrgServer {
+        fn new(names_org: bool) -> Self {
+            OrgServer {
+                signer: PolicySigner::trusted(),
+                org_id: random_id(),
+                own_id: random_id(),
+                shared_id: random_id(),
+                collection_id: random_id(),
+                names_org,
+            }
+        }
+
+        fn policy(&self, account: &Linked, org_id: &str) -> Value {
+            self.policy_for(&account.user_id, org_id, json!({}))
+        }
+
+        fn policy_for(&self, subject_user_id: &str, org_id: &str, policies: Value) -> Value {
+            self.signer.envelope(
+                ClientKind::Desktop,
+                org_id,
+                subject_user_id,
+                policies,
+                now_unix() as i64,
+            )
+        }
+
+        fn answer(&self, account: &Linked, org_access: &str, policy_org: Option<&str>) -> Value {
+            let mut shared = server_credential(&self.shared_id, "Shared");
+            shared["is_shared"] = json!(true);
+            shared["collection_ids"] = json!([self.collection_id]);
+            let mut body = pull_body(vec![server_credential(&self.own_id, "Own"), shared]);
+            body["collections"] = json!([{ "id": self.collection_id, "name": "Team" }]);
+            body["org_access"] = json!(org_access);
+            if self.names_org {
+                body["organization_id"] = json!(self.org_id);
+            }
+            if let Some(org_id) = policy_org {
+                body["policy"] = self.policy(account, org_id);
+            }
+            body
+        }
+
+        fn granting(&self, account: &Linked) -> Value {
+            self.answer(account, "active", Some(&self.org_id))
+        }
+
+        fn without_a_policy(&self, account: &Linked) -> Value {
+            self.answer(account, "active", None)
+        }
+
+        fn shared_local_id(&self, core: &Core) -> String {
+            with_vault(core, |v| {
+                v.list_credentials()
+                    .iter()
+                    .find(|c| c.server_id.as_deref() == Some(self.shared_id.as_str()))
+                    .map(|c| c.id.to_string())
+                    .unwrap()
+            })
+        }
+    }
+
+    fn sync_answering(
+        account: &Linked,
+        body: Value,
+        me: Value,
+        failed_save: bool,
+    ) -> Result<SyncReport, CoreError> {
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == wire.kind.sync_route() {
+                if failed_save {
+                    save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                }
+                return Ok(wire.sealed(req, 200, &body));
+            }
+            assert_eq!(path, ME_ROUTE);
+            Ok(wire.sealed(req, 200, &me))
+        });
+        account.core.sync_now(&http, true)
+    }
+
+    fn synced(account: &Linked, body: Value) {
+        assert_eq!(
+            sync_answering(account, body, json!({}), false)
+                .unwrap()
+                .errors,
+            Vec::<String>::new()
+        );
+    }
+
+    fn shared_visible(core: &Core) -> bool {
+        let data = core.list_data().unwrap();
+        let codes = core.codes_now().unwrap();
+        assert!(data.credentials.iter().any(|c| c.label == "Own"));
+        assert_eq!(codes.len(), data.credentials.len());
+        let listed = data.credentials.iter().any(|c| c.is_shared);
+        assert_eq!(listed, !data.collections.is_empty());
+        listed
+    }
+
+    fn org_linked(names_org: bool) -> (Linked, OrgServer) {
+        let account = linked(ClientKind::Desktop);
+        let server = OrgServer::new(names_org);
+        account
+            .core
+            .edit(|v| {
+                v.add_credential(credential("Own", Some(server.own_id.clone()), false));
+                Ok(((), true))
+            })
+            .unwrap();
+        (account, server)
+    }
+
+    #[test]
+    fn an_old_vault_hides_its_shared_codes_until_its_first_pull() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            let envelope = server.policy(&account, &server.org_id).to_string();
+            let (stored, _) = crate::policy::apply_response(
+                ClientKind::Desktop,
+                None,
+                Some(&envelope),
+                Some("active"),
+                Some(&account.user_id),
+                now_unix() as i64,
+            );
+            account
+                .core
+                .edit(|v| {
+                    v.add_credential(credential("Shared", Some(server.shared_id.clone()), true));
+                    v.data_mut().org_collections.push(OrgCollection {
+                        id: server.collection_id.clone(),
+                        name: "Team".into(),
+                    });
+                    v.set_client_policy(stored);
+                    Ok(((), true))
+                })
+                .unwrap();
+
+            assert!(!shared_visible(&account.core), "names org: {names_org}");
+            assert!(
+                !shared_visible(&reopened(&account)),
+                "names org: {names_org}"
+            );
+
+            synced(&account, server.granting(&account));
+
+            assert!(shared_visible(&account.core), "names org: {names_org}");
+        }
+    }
+
+    #[test]
+    fn a_stored_policy_alone_unlocks_shared_codes_only_when_the_server_names_the_org() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            synced(&account, server.granting(&account));
+            assert!(shared_visible(&account.core), "names org: {names_org}");
+
+            synced(&account, server.without_a_policy(&account));
+
+            assert!(with_vault(&account.core, |v| {
+                crate::policy::valid_payload(v.client_policy())
+                    .is_some_and(|p| p.org_id == server.org_id)
+            }));
+            assert_eq!(
+                shared_visible(&account.core),
+                names_org,
+                "names org: {names_org}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_of_another_organization_does_not_unlock_shared_codes_the_server_names() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            let other_org = random_id();
+
+            synced(
+                &account,
+                server.answer(&account, "active", Some(&other_org)),
+            );
+            assert_eq!(
+                shared_visible(&account.core),
+                !names_org,
+                "names org: {names_org}"
+            );
+
+            synced(&account, server.granting(&account));
+            assert!(shared_visible(&account.core), "names org: {names_org}");
+        }
+    }
+
+    #[test]
+    fn reveal_code_and_export_of_a_shared_code_follow_the_organization_access() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, mut server) = org_linked(names_org);
+            let reauth = || Reauth::Password(account.password.clone());
+            let own = with_vault(&account.core, |v| {
+                v.list_credentials()
+                    .iter()
+                    .find(|c| c.label == "Own")
+                    .map(|c| c.id.to_string())
+                    .unwrap()
+            });
+            let exported = || {
+                let export = account
+                    .core
+                    .vault_export(reauth(), "json".into(), None)
+                    .unwrap();
+                let text = String::from_utf8(export.content).unwrap();
+                (export.count, text.contains("Shared"), text.contains("Own"))
+            };
+            synced(&account, server.granting(&account));
+            let shared = server.shared_local_id(&account.core);
+
+            assert!(account
+                .core
+                .credential_reveal(shared.clone(), reauth())
+                .is_ok());
+            assert!(account.core.code_for(shared.clone(), now_unix()).is_ok());
+            assert_eq!(exported(), (2, true, true));
+
+            let granting_org = std::mem::replace(&mut server.org_id, random_id());
+            synced(&account, server.without_a_policy(&account));
+
+            assert_eq!(
+                code(account.core.credential_reveal(shared.clone(), reauth())),
+                "shared_code_unavailable"
+            );
+            assert_eq!(
+                code(account.core.code_for(shared.clone(), now_unix())),
+                "shared_code_unavailable"
+            );
+            assert_eq!(exported(), (1, false, true));
+            assert!(account
+                .core
+                .credential_reveal(own.clone(), reauth())
+                .is_ok());
+            assert!(account.core.code_for(own.clone(), now_unix()).is_ok());
+
+            server.org_id = granting_org;
+            synced(&account, server.granting(&account));
+            assert!(account
+                .core
+                .credential_reveal(shared.clone(), reauth())
+                .is_ok());
+            assert!(account.core.code_for(shared, now_unix()).is_ok());
+            assert_eq!(exported(), (2, true, true));
+        }
+    }
+
+    #[test]
+    fn the_organization_access_survives_a_restart() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, mut server) = org_linked(names_org);
+            synced(&account, server.granting(&account));
+            assert!(
+                shared_visible(&reopened(&account)),
+                "names org: {names_org}"
+            );
+
+            server.org_id = random_id();
+            synced(&account, server.without_a_policy(&account));
+            assert!(
+                !shared_visible(&reopened(&account)),
+                "names org: {names_org}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_organization_turn_off_whose_save_failed_is_held_until_a_save_succeeds() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            for org_access in ["active", "revoked"] {
+                let (account, mut server) = org_linked(names_org);
+                synced(&account, server.granting(&account));
+                assert!(shared_visible(&account.core));
+                server.org_id = random_id();
+                let turn_off = server.answer(&account, org_access, None);
+
+                assert_eq!(
+                    code(sync_answering(&account, turn_off, json!({}), true)),
+                    "io_error",
+                    "names org: {names_org}, {org_access}"
+                );
+
+                held_across_a_lock_until_a_save_succeeds(&account, |core| !shared_visible(core));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_codes_stay_hidden_unless_the_answer_says_the_access_is_active() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            for org_access in [Some("revoked"), None] {
+                let (account, server) = org_linked(names_org);
+                let mut answer = server.granting(&account);
+                match org_access {
+                    Some(org_access) => answer["org_access"] = json!(org_access),
+                    None => drop(answer.as_object_mut().unwrap().remove("org_access")),
+                }
+
+                synced(&account, answer);
+
+                assert!(holds_shared_codes(&account.core));
+                assert!(
+                    !shared_visible(&account.core),
+                    "names org: {names_org}, {org_access:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_accepted_before_the_account_id_was_known_is_checked_once_it_is() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            forget_user_id(&account);
+            let mut answer = server.granting(&account);
+            answer["policy"] = server.policy_for(&random_id(), &server.org_id, json!({}));
+
+            let report =
+                sync_answering(&account, answer, json!({ "id": account.user_id }), false).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new());
+            assert!(with_vault(&account.core, |v| {
+                v.client_policy().is_some_and(|p| p.fail_closed)
+            }));
+            assert!(!shared_visible(&account.core), "names org: {names_org}");
+        }
+    }
+
+    #[test]
+    fn an_export_while_the_codes_are_locked_leaves_out_the_shared_codes() {
+        for names_org in SERVER_NAMES_THE_ORG {
+            let (account, server) = org_linked(names_org);
+            let mut answer = server.granting(&account);
+            answer["policy"] = server.policy_for(
+                &account.user_id,
+                &server.org_id,
+                json!({ "require_server_check": true, "offline_grace_hours": 1 }),
+            );
+            synced(&account, answer);
+            let export = || {
+                let export = account
+                    .core
+                    .vault_export(
+                        Reauth::Password(account.password.clone()),
+                        "json".into(),
+                        None,
+                    )
+                    .unwrap();
+                let text = String::from_utf8(export.content).unwrap();
+                (export.count, text.contains("Shared"), text.contains("Own"))
+            };
+            assert_eq!(export(), (2, true, true));
+
+            account
+                .core
+                .edit(|v| {
+                    v.set_last_server_check(now_unix() as i64 - 2 * 3600);
+                    Ok(((), true))
+                })
+                .unwrap();
+
+            assert_eq!(export(), (1, false, true), "names org: {names_org}");
+        }
     }
 }

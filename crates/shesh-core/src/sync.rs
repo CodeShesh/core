@@ -75,6 +75,8 @@ pub struct SyncPullResponse {
     #[serde(default)]
     pub org_access: Option<String>,
     #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
     pub withheld_ids: Vec<String>,
     #[serde(default)]
     pub legacy_id_map: Option<crate::legacy_ids::LegacyIdMap>,
@@ -815,6 +817,9 @@ pub fn wipe_account_data(data: &mut VaultData, now: i64) -> UnlinkWipe {
     data.meta.transport_public_key = None;
     data.meta.transport_server_public_key = None;
     data.meta.pending_link = None;
+    data.meta.org_access = None;
+    data.meta.organization_id = None;
+    data.meta.policy_in_last_answer = false;
     data.meta.last_modified = now;
 
     stats
@@ -993,6 +998,9 @@ mod tests {
                 transport_server_public_key: None,
                 server_denied: false,
                 pending_link: None,
+                org_access: None,
+                organization_id: None,
+                policy_in_last_answer: false,
             },
         }
     }
