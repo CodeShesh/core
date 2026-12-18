@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use super::{commit, now_unix, parse_id, Core, State};
+use super::{commit, commit_then, now_unix, parse_id, Core, State};
 use crate::api::{
     api_exchange, classify_plain, join, normalize_server, send_api_once, ApiClient, ApiErr,
     HttpErr, TransportCtx, DEFAULT_SERVER_URL, LIMIT_ERR, TRANSPORT_ERR,
@@ -22,7 +22,7 @@ const UPDATE_REQUIRED_ERR: &str = "app_update_required";
 
 const ACCOUNT_DENIED_ERR: &str = "account_access_denied";
 
-const CANCELLED_ERR: &str = "cancelled";
+pub(super) const CANCELLED_ERR: &str = "cancelled";
 
 const ME_ROUTE: &str = "/api/users/me";
 
@@ -310,12 +310,16 @@ impl Core {
         state.net.gate(duty).try_begin(now, forced)
     }
 
-    pub(super) fn net_finish(&self, duty: NetDuty, reachable: bool) {
+    pub(super) fn net_finish(&self, duty: NetDuty, reachable: Option<bool>) {
         let now = now_unix();
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         let g = &mut state.net;
+        let Some(reachable) = reachable else {
+            g.gate(duty).release();
+            return;
+        };
         g.gate(duty).finish(now, reachable);
         if reachable {
             g.health = NetHealth::default();
@@ -395,33 +399,33 @@ impl Core {
         }
     }
 
-    fn apply_remote_unlink(&self, link: &sync::LinkIdentity) -> bool {
-        let Ok(mut state) = self.state.lock() else {
-            return false;
+    fn apply_remote_unlink(&self, link: &sync::LinkIdentity) -> Result<bool, CoreError> {
+        let mut state = self.lock_state()?;
+        let mut next = match state.vault.as_ref() {
+            Some(v) if sync::same_link(link, v.data()) => v.clone(),
+            _ => return Ok(false),
         };
-        let stats = match state.vault.as_ref() {
-            Some(v) if !sync::same_link(link, v.data()) => return false,
-            Some(v) => {
-                let mut next = v.clone();
-                let stats = sync::wipe_account_data(next.data_mut(), now_unix() as i64);
-                let _ = commit(&mut state, next);
-                stats
-            }
-            None => return false,
-        };
-
-        state.needs_reauth = false;
-        state.update_base = None;
-        state.account_unlinked = Some(AccountUnlinkedDto {
-            credentials_removed: stats.credentials_removed as u32,
-            folders_removed: stats.folders_removed as u32,
-            credentials_kept: stats.credentials_kept as u32,
+        let stats = sync::wipe_account_data(next.data_mut(), now_unix() as i64);
+        let mut unlinked = false;
+        let saved = commit_then(&mut state, next, |state| {
+            state.needs_reauth = false;
+            state.update_base = None;
+            state.account_unlinked = Some(AccountUnlinkedDto {
+                credentials_removed: stats.credentials_removed as u32,
+                folders_removed: stats.folders_removed as u32,
+                credentials_kept: stats.credentials_kept as u32,
+            });
+            unlinked = true;
         });
-        true
+        if unlinked {
+            Ok(true)
+        } else {
+            saved.map(|()| false)
+        }
     }
 
     fn sync_unlinked(&self, link: &sync::LinkIdentity) -> Result<SyncReport, CoreError> {
-        if self.apply_remote_unlink(link) {
+        if self.apply_remote_unlink(link)? {
             Err(self.host.client.unlinked_code().into())
         } else {
             Ok(SyncReport::skipped())
@@ -429,10 +433,10 @@ impl Core {
     }
 
     fn unlinked_code(&self, link: &sync::LinkIdentity) -> String {
-        if self.apply_remote_unlink(link) {
-            self.host.client.unlinked_code().to_string()
-        } else {
-            "not_linked".to_string()
+        match self.apply_remote_unlink(link) {
+            Ok(true) => self.host.client.unlinked_code().to_string(),
+            Ok(false) => "not_linked".to_string(),
+            Err(e) => e.code().to_string(),
         }
     }
 
@@ -650,9 +654,10 @@ impl Core {
             if let Some(server_key) = server_public_key {
                 next.set_transport_server_public_key(server_key);
             }
-            commit(&mut state, next)?;
-            state.pending_link = None;
-            state.needs_reauth = false;
+            commit_then(&mut state, next, |state| {
+                state.pending_link = None;
+                state.needs_reauth = false;
+            })?;
         }
         self.link_status()
     }
@@ -684,9 +689,10 @@ impl Core {
             let mut state = self.lock_state()?;
             let mut next = state.vault.as_ref().ok_or("locked")?.clone();
             sync::wipe_account_data(next.data_mut(), now_unix() as i64);
-            commit(&mut state, next)?;
-            state.update_base = None;
-            state.needs_reauth = false;
+            commit_then(&mut state, next, |state| {
+                state.update_base = None;
+                state.needs_reauth = false;
+            })?;
         }
         Ok(LinkDisconnectedDto { server_unreachable })
     }
@@ -697,8 +703,9 @@ impl Core {
         }
         let out = self.sync_now_inner(http);
         let reachable = match &out {
-            Ok(r) => !r.offline,
-            Err(_) => true,
+            Err(e) if e.code() == CANCELLED_ERR => None,
+            Ok(r) => Some(!r.offline),
+            Err(_) => Some(true),
         };
         self.net_finish(NetDuty::Sync, reachable);
         out
@@ -1406,7 +1413,11 @@ impl Core {
             return false;
         }
         let res = self.authed_api(&self.api_client(http, false), "GET", ME_ROUTE, None);
-        let reachable = !matches!(&res, Err(e) if e.code() == "network_error");
+        let reachable = match &res {
+            Err(e) if e.code() == CANCELLED_ERR => None,
+            Err(e) => Some(e.code() != "network_error"),
+            Ok(_) => Some(true),
+        };
         self.net_finish(NetDuty::Heartbeat, reachable);
         true
     }
@@ -1487,6 +1498,7 @@ mod tests {
         NONCE_HEADER, SEALED_V1, TRANSPORT_HEADER,
     };
     use crate::vault::OrgCollection;
+    use crate::vault::{save_faults, SaveStep, SavedFile};
 
     const SERVER: &str = "https://shesh.example.test";
 
@@ -2314,6 +2326,99 @@ mod tests {
         let status = account.core.link_status().unwrap();
         assert!(!status.linked && !status.needs_reauth);
         assert_eq!(account.core.update_base(), DEFAULT_SERVER_URL);
+    }
+
+    #[test]
+    fn an_unlink_whose_save_failed_keeps_the_link_and_reports_the_error() {
+        let account = linked(ClientKind::Desktop);
+        let http = FakeHttp::answering(|_| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
+        });
+
+        assert_eq!(code(account.core.sync_now(&http, false)), "io_error");
+
+        assert_eq!(account.core.take_account_unlinked().unwrap(), None);
+        assert!(account.core.link_status().unwrap().linked);
+    }
+
+    #[test]
+    fn an_unlink_saved_before_the_directory_sync_failed_is_reported() {
+        let account = linked(ClientKind::Desktop);
+        let http = FakeHttp::answering(|_| {
+            save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
+            Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
+        });
+
+        assert_eq!(
+            code(account.core.sync_now(&http, false)),
+            "desktop_unlinked"
+        );
+
+        assert!(account.core.take_account_unlinked().unwrap().is_some());
+        assert!(!account.core.link_status().unwrap().linked);
+    }
+
+    #[test]
+    fn a_finalize_saved_before_the_directory_sync_failed_ends_the_pending_link() {
+        let (_dir, core) = unlocked(ClientKind::Desktop);
+        let device = generate_keypair();
+        let server_keys = generate_keypair();
+        let access = random_id();
+        {
+            let mut state = core.lock_state().unwrap();
+            state.needs_reauth = true;
+            state.pending_link = Some(PendingLink {
+                server_url: SERVER.to_string(),
+                token: random_id(),
+                access_token: Some(access.clone()),
+                email: Some("user@example.com".into()),
+                language: None,
+                install_id: random_id(),
+                transport_private_key: device.private_key,
+                transport_public_key: device.public_key,
+                transport_server_public_key: Some(server_keys.public_key),
+            });
+        }
+
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
+        assert_eq!(code(core.link_finalize()), "io_error");
+
+        let status = core.link_status().unwrap();
+        assert!(status.linked && !status.needs_reauth);
+        assert_eq!(access_token(&core), access);
+        assert_eq!(code(core.link_finalize()), "no_pending_link");
+    }
+
+    #[test]
+    fn a_disconnect_saved_before_the_directory_sync_failed_forgets_the_server() {
+        let account = linked(ClientKind::Desktop);
+        account.core.lock_state().unwrap().needs_reauth = true;
+        let http = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+
+        save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
+        assert_eq!(code(account.core.link_disconnect(&http)), "io_error");
+
+        let status = account.core.link_status().unwrap();
+        assert!(!status.linked && !status.needs_reauth);
+        assert_eq!(account.core.update_base(), DEFAULT_SERVER_URL);
+    }
+
+    #[test]
+    fn a_cancelled_run_after_a_failure_keeps_the_offline_backoff() {
+        let account = linked(ClientKind::Desktop);
+        let offline = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        assert!(account.core.sync_now(&offline, false).unwrap().offline);
+        let before = account.core.link_status().unwrap();
+        assert!(before.offline);
+
+        let cancelled = FakeHttp::answering(|_| Err(HttpError::Cancelled));
+        assert_eq!(code(account.core.sync_now(&cancelled, true)), "cancelled");
+
+        let after = account.core.link_status().unwrap();
+        assert!(after.offline);
+        assert_eq!(after.next_retry_at, before.next_retry_at);
+        assert!(account.core.sync_now(&offline, false).unwrap().skipped);
     }
 
     #[test]

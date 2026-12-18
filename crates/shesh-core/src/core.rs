@@ -54,9 +54,18 @@ struct State {
 }
 
 fn commit(state: &mut State, next: Vault) -> Result<(), CoreError> {
+    commit_then(state, next, |_| {})
+}
+
+fn commit_then(
+    state: &mut State,
+    next: Vault,
+    published: impl FnOnce(&mut State),
+) -> Result<(), CoreError> {
     let saved = next.save();
     if reached_disk(&saved) {
         state.vault = Some(next);
+        published(state);
     }
     saved.map_err(map_vault_err)
 }
@@ -891,10 +900,12 @@ impl Core {
             return Err("config_skipped".into());
         }
         let out = self.fetch_config_inner(http);
-        self.net_finish(
-            account::NetDuty::Config,
-            !matches!(&out, Err(e) if e.code() == CONFIG_FETCH_ERR),
-        );
+        let reachable = match &out {
+            Err(e) if e.code() == account::CANCELLED_ERR => None,
+            Err(e) => Some(e.code() != CONFIG_FETCH_ERR),
+            Ok(_) => Some(true),
+        };
+        self.net_finish(account::NetDuty::Config, reachable);
         out
     }
 
