@@ -394,7 +394,8 @@ impl Core {
                         next.set_transport_server_public_key(key);
                     }
                 }
-                let _ = commit(&mut state, next);
+                let _ = next.save();
+                state.vault = Some(next);
             }
         }
     }
@@ -406,8 +407,7 @@ impl Core {
             _ => return Ok(false),
         };
         let stats = sync::wipe_account_data(next.data_mut(), now_unix() as i64);
-        let mut unlinked = false;
-        let saved = commit_then(&mut state, next, |state| {
+        commit_then(&mut state, next, |state| {
             state.needs_reauth = false;
             state.update_base = None;
             state.account_unlinked = Some(AccountUnlinkedDto {
@@ -415,13 +415,8 @@ impl Core {
                 folders_removed: stats.folders_removed as u32,
                 credentials_kept: stats.credentials_kept as u32,
             });
-            unlinked = true;
-        });
-        if unlinked {
-            Ok(true)
-        } else {
-            saved.map(|()| false)
-        }
+        })?;
+        Ok(true)
     }
 
     fn sync_unlinked(&self, link: &sync::LinkIdentity) -> Result<SyncReport, CoreError> {
@@ -2343,20 +2338,55 @@ mod tests {
     }
 
     #[test]
-    fn an_unlink_saved_before_the_directory_sync_failed_is_reported() {
+    fn an_unlink_saved_before_the_directory_sync_failed_is_applied_with_its_error() {
         let account = linked(ClientKind::Desktop);
+        assert_eq!(account.core.update_base(), SERVER);
         let http = FakeHttp::answering(|_| {
             save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
             Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
         });
 
-        assert_eq!(
-            code(account.core.sync_now(&http, false)),
-            "desktop_unlinked"
-        );
+        assert_eq!(code(account.core.sync_now(&http, false)), "io_error");
 
         assert!(account.core.take_account_unlinked().unwrap().is_some());
         assert!(!account.core.link_status().unwrap().linked);
+        assert_eq!(account.core.update_base(), DEFAULT_SERVER_URL);
+    }
+
+    #[test]
+    fn a_refreshed_token_whose_save_failed_is_still_used_by_the_next_call() {
+        let account = linked(ClientKind::Desktop);
+        let fresh = random_id();
+        let wire = account.wire.clone();
+        let old = account.token.clone();
+        let answer_fresh = fresh.clone();
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            let bearer = req.header("Authorization").unwrap().to_string();
+            if path == ClientKind::Desktop.link_refresh_route() {
+                save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                return Ok(wire.sealed(req, 200, &json!({ "access_token": answer_fresh })));
+            }
+            if bearer == format!("Bearer {old}") {
+                return Ok(plain(401, r#"{"detail":"invalid_token"}"#));
+            }
+            Ok(wire.sealed(req, 200, &json!({})))
+        });
+
+        account.core.account_info(&http).unwrap();
+        account.core.account_info(&http).unwrap();
+
+        assert_eq!(
+            http.sent().iter().map(line).collect::<Vec<_>>(),
+            vec![
+                format!("GET {ME_ROUTE}"),
+                "POST /api/auth/desktop/refresh".to_string(),
+                format!("GET {ME_ROUTE}"),
+                format!("GET {ME_ROUTE}"),
+            ]
+        );
+        assert_eq!(access_token(&account.core), fresh);
+        assert!(!needs_reauth(&account.core));
     }
 
     #[test]
@@ -2394,6 +2424,7 @@ mod tests {
     fn a_disconnect_saved_before_the_directory_sync_failed_forgets_the_server() {
         let account = linked(ClientKind::Desktop);
         account.core.lock_state().unwrap().needs_reauth = true;
+        assert_eq!(account.core.update_base(), SERVER);
         let http = FakeHttp::answering(|_| Err(HttpError::Unreachable));
 
         save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
