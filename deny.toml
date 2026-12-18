@@ -8,6 +8,9 @@ all-features = true
 # A crate with a RustSec advisory, unmaintained or yanked fails the run.
 unmaintained = "all"
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0374", reason = "binding generator only, not linked into the app" },
+]
 
 [licenses]
 # Every licence a crate in the lockfile needs today. A new licence is a
@@ -21,6 +24,46 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+
+[[licenses.exceptions]]
+crate = "uniffi"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_bindgen"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_core"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_internal_macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_meta"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_parse_rs"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_pipeline"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_udl"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "target-lexicon"
+allow = ["Apache-2.0 WITH LLVM-exception"]
 
 # The workspace crates are not published and carry the repository's own
 # licence (LICENSE), which is not an SPDX licence.

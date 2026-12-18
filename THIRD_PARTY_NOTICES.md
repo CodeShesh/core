@@ -37,3 +37,16 @@ Licences, as each crate declares them:
 | 1 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
 
 `deny.toml` lists the licences allowed, and CI fails when a crate brings another one.
+
+## UniFFI (MPL-2.0)
+
+The Android library (`shesh-ffi`) is built with these UniFFI crates, version 0.33.0, which are licensed under the Mozilla Public License 2.0:
+
+- `uniffi`
+- `uniffi_core`
+- `uniffi_macros`
+- `uniffi_internal_macros`
+- `uniffi_meta`
+- `uniffi_pipeline`
+
+They are used unmodified. Their source code is available at https://github.com/mozilla/uniffi-rs (tag `v0.33.0`) and on crates.io, and the licence text is at https://mozilla.org/MPL/2.0/. The crates `uniffi_bindgen`, `uniffi_parse_rs` and `uniffi_udl`, under the same licence, only generate the Kotlin bindings and are not part of the library.
