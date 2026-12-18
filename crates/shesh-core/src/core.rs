@@ -8,10 +8,12 @@ use zeroize::Zeroizing;
 
 use crate::api::{join, normalize_server, ApiClient, DEFAULT_SERVER_URL};
 use crate::dto::{
-    AutolockDto, CodeDto, CollectionDto, ConfigDto, CredentialDto, CredentialInput,
-    CredentialPatch, DataDto, ExportDto, FolderDto, ImportItemDto, ImportResultDto,
-    OtpauthFieldsDto, PolicyStatusDto, StatusDto,
+    AccountUnlinkedDto, AutolockDto, CodeDto, CollectionDto, ConfigDto, CredentialDto,
+    CredentialInput, CredentialPatch, DataDto, ExportDto, FolderDto, ImportItemDto,
+    ImportResultDto, OtpauthFieldsDto, PolicyStatusDto, StatusDto,
 };
+
+mod account;
 use crate::error::{map_vault_err, CoreError};
 use crate::host::HostConfig;
 use crate::http::{Http, HttpError};
@@ -44,6 +46,28 @@ struct State {
     last_activity: Option<Instant>,
     install: Option<InstallState>,
     update_base: Option<String>,
+    pending_link: Option<account::PendingLink>,
+    needs_reauth: bool,
+    last_server_contact: u64,
+    net: account::NetState,
+    account_unlinked: Option<AccountUnlinkedDto>,
+}
+
+fn commit(state: &mut State, next: Vault) -> Result<(), CoreError> {
+    commit_then(state, next, |_| {})
+}
+
+fn commit_then(
+    state: &mut State,
+    next: Vault,
+    published: impl FnOnce(&mut State),
+) -> Result<(), CoreError> {
+    let saved = next.save();
+    if reached_disk(&saved) {
+        state.vault = Some(next);
+        published(state);
+    }
+    saved.map_err(map_vault_err)
 }
 
 pub struct Core {
@@ -176,11 +200,7 @@ impl Core {
         if !changed {
             return Ok(out);
         }
-        let saved = next.save();
-        if reached_disk(&saved) {
-            state.vault = Some(next);
-        }
-        saved.map_err(map_vault_err)?;
+        commit(&mut state, next)?;
         Ok(out)
     }
 
@@ -876,11 +896,26 @@ impl Core {
     }
 
     pub fn fetch_config(&self, http: &dyn Http) -> Result<ConfigDto, CoreError> {
+        if !self.net_begin(account::NetDuty::Config, false) {
+            return Err("config_skipped".into());
+        }
+        let out = self.fetch_config_inner(http);
+        let reachable = match &out {
+            Err(e) if e.code() == account::CANCELLED_ERR => None,
+            Err(e) => Some(e.code() != CONFIG_FETCH_ERR),
+            Ok(_) => Some(true),
+        };
+        self.net_finish(account::NetDuty::Config, reachable);
+        out
+    }
+
+    fn fetch_config_inner(&self, http: &dyn Http) -> Result<ConfigDto, CoreError> {
         let base = self.update_base();
         let url = join(&base, self.host.client.config_route());
         let client = ApiClient {
             http,
             host: &self.host,
+            legacy_id_map: false,
         };
         let resp = http.send(client.request("GET", url)).map_err(|e| match e {
             HttpError::Cancelled => CoreError::new("cancelled"),
@@ -2227,17 +2262,34 @@ mod tests {
 
     #[test]
     fn a_failed_config_fetch_says_why() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = core_in(dir.path());
         for (answer, expected) in [
             (Err(HttpError::Cancelled), "cancelled"),
             (Err(HttpError::Unreachable), "config_fetch_failed"),
             (Ok(plain(503, "{}")), "config_fetch_failed"),
             (Ok(plain(200, "<html>")), "config_fetch_failed"),
         ] {
+            let dir = tempfile::tempdir().unwrap();
+            let core = core_in(dir.path());
             let http = FakeHttp::answering(move |_| answer.clone());
             assert_eq!(code(core.fetch_config(&http)), expected);
         }
+    }
+
+    #[test]
+    fn a_failed_config_fetch_waits_out_its_backoff_and_a_success_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        let down = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        assert_eq!(code(core.fetch_config(&down)), "config_fetch_failed");
+        assert_eq!(code(core.fetch_config(&down)), "config_skipped");
+        assert_eq!(down.sent().len(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        let up = FakeHttp::answering(|_| Ok(plain(200, "{}")));
+        core.fetch_config(&up).unwrap();
+        core.fetch_config(&up).unwrap();
+        assert_eq!(up.sent().len(), 2);
     }
 
     #[test]

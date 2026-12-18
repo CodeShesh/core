@@ -43,24 +43,29 @@ pub(crate) enum ApiErr {
 pub(crate) struct ApiClient<'a> {
     pub(crate) http: &'a dyn Http,
     pub(crate) host: &'a HostConfig,
+    pub(crate) legacy_id_map: bool,
 }
 
 impl ApiClient<'_> {
-    fn kind(&self) -> ClientKind {
+    pub(crate) fn kind(&self) -> ClientKind {
         self.host.client
     }
 
     pub(crate) fn request(&self, method: &str, url: String) -> HttpRequest {
+        let mut headers = vec![
+            HttpHeader::new("X-App-Version", self.host.app_version.as_str()),
+            HttpHeader::new(
+                crate::policy::POLICY_KEY_IDS_HEADER,
+                crate::policy::trusted_policy_key_ids(),
+            ),
+        ];
+        if self.legacy_id_map {
+            headers.push(HttpHeader::new(crate::legacy_ids::MAP_HEADER, "1"));
+        }
         HttpRequest {
             method: method.to_string(),
             url,
-            headers: vec![
-                HttpHeader::new("X-App-Version", self.host.app_version.as_str()),
-                HttpHeader::new(
-                    crate::policy::POLICY_KEY_IDS_HEADER,
-                    crate::policy::trusted_policy_key_ids(),
-                ),
-            ],
+            headers,
             body: None,
         }
     }
@@ -324,6 +329,7 @@ mod tests {
         let client = ApiClient {
             http: &http,
             host: &host,
+            legacy_id_map: false,
         };
 
         let answer = api_exchange(
@@ -360,6 +366,38 @@ mod tests {
     }
 
     #[test]
+    fn every_request_names_this_build() {
+        let host = host(ClientKind::Desktop);
+        let http = FakeHttp::answering(|_| Ok(plain(204, "")));
+        let client = ApiClient {
+            http: &http,
+            host: &host,
+            legacy_id_map: false,
+        };
+
+        let req = client.request("GET", "https://shesh.example.com/x".to_string());
+
+        assert_eq!(req.header("x-app-version"), Some("9.8.7"));
+        assert_eq!(req.header("x-legacy-id-map"), None);
+    }
+
+    #[test]
+    fn a_vault_with_number_ids_asks_for_the_map_and_still_names_this_build() {
+        let host = host(ClientKind::Desktop);
+        let http = FakeHttp::answering(|_| Ok(plain(204, "")));
+        let client = ApiClient {
+            http: &http,
+            host: &host,
+            legacy_id_map: true,
+        };
+
+        let req = client.request("GET", "https://shesh.example.com/x".to_string());
+
+        assert_eq!(req.header("x-app-version"), Some("9.8.7"));
+        assert_eq!(req.header("x-legacy-id-map"), Some("1"));
+    }
+
+    #[test]
     fn a_post_without_a_payload_sends_an_empty_unsealed_body() {
         let link = link();
         let host = host(ClientKind::Desktop);
@@ -367,6 +405,7 @@ mod tests {
         let client = ApiClient {
             http: &http,
             host: &host,
+            legacy_id_map: false,
         };
 
         let answer = api_exchange(
@@ -435,6 +474,7 @@ mod tests {
             let client = ApiClient {
                 http: &http,
                 host: &host,
+                legacy_id_map: false,
             };
 
             let answer = send_api_once(
@@ -472,6 +512,7 @@ mod tests {
         let client = ApiClient {
             http: &http,
             host: &host,
+            legacy_id_map: false,
         };
         assert!(matches!(
             api_exchange(
@@ -495,6 +536,7 @@ mod tests {
         let client = ApiClient {
             http: &http,
             host: &host,
+            legacy_id_map: false,
         };
         assert!(matches!(
             api_exchange(
@@ -526,6 +568,7 @@ mod tests {
             let client = ApiClient {
                 http: &http,
                 host: &host,
+                legacy_id_map: false,
             };
             let exchanged = api_exchange(
                 &client,
@@ -563,6 +606,7 @@ mod tests {
         let client = ApiClient {
             http: &http,
             host: &host,
+            legacy_id_map: false,
         };
         assert!(matches!(
             api_exchange(

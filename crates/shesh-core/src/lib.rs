@@ -1,7 +1,6 @@
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();
 
-#[allow(dead_code)]
 mod api;
 pub mod autolock;
 pub mod client;

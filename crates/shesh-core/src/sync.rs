@@ -939,6 +939,10 @@ impl NetGate {
         }
     }
 
+    pub fn release(&mut self) {
+        self.in_flight = false;
+    }
+
     pub fn is_in_flight(&self) -> bool {
         self.in_flight
     }

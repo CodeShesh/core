@@ -8,15 +8,16 @@ The import code and its test files name other authenticator apps (Aegis, 2FAS, a
 
 ## Rust crates
 
-`Cargo.lock` holds 192 crates from crates.io, the test-only and build-tool ones included. Each crate keeps its own licence; the licence texts ship with each crate's source on crates.io.
+`Cargo.lock` holds 220 crates from crates.io, the test-only and build-tool ones included. Each crate keeps its own licence; the licence texts ship with each crate's source on crates.io.
 
 Licences, as each crate declares them:
 
 | Crates | Licence expression |
 | ---: | --- |
-| 100 | `MIT OR Apache-2.0` |
-| 31 | `Apache-2.0 OR MIT` |
-| 17 | `MIT` |
+| 106 | `MIT OR Apache-2.0` |
+| 34 | `Apache-2.0 OR MIT` |
+| 18 | `MIT` |
+| 18 | `Unicode-3.0` |
 | 9 | `MIT/Apache-2.0` |
 | 9 | `MPL-2.0` |
 | 4 | `Unlicense OR MIT` |

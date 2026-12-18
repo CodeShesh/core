@@ -11,6 +11,7 @@ publish = false
 name = "shesh_core"
 
 [dependencies]
+url = "2.5"
 # --- crypto / vault ---
 argon2 = "0.6"
 aes-gcm = "0.11"
