@@ -292,6 +292,16 @@ impl Core {
         self.0.phone_set_credentials(http.as_ref(), id, csv)
     }
 
+    pub fn phone_assign(
+        &self,
+        http: Arc<dyn Http>,
+        phone_id: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+    ) -> Result<String, CoreError> {
+        self.0.phone_assign(http.as_ref(), phone_id, add, remove)
+    }
+
     pub fn devices_list(&self, http: Arc<dyn Http>) -> Result<Vec<DeviceDto>, CoreError> {
         self.0.devices_list(http.as_ref())
     }
