@@ -1,0 +1,783 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::api::{join, normalize_server};
+use crate::client::ClientKind;
+use crate::error::{map_vault_err, CoreError};
+use crate::http::{Http, HttpError, HttpHeader, HttpRequest};
+use crate::vault::SavedFile;
+
+pub(crate) const STATE_FILE: &str = "analytics.json";
+
+const QUEUE_CAP: usize = 200;
+
+const SEND_ROUTE: &str = "/api/send";
+
+const SEND_FAILED_ERR: &str = "analytics_send_failed";
+
+const MAX_SCREEN_LEN: usize = 32;
+
+const EVENTS: [(&str, &[&str]); 13] = [
+    ("app_opened", &[]),
+    ("app_locked", &[]),
+    ("vault_created", &[]),
+    ("account_linked", &[]),
+    ("code_added", &[]),
+    ("code_copied", &[]),
+    ("codes_imported", &["count"]),
+    ("qr_scanned", &[]),
+    ("sync_completed", &["pulled", "pushed", "deleted"]),
+    ("add_chooser_opened", &[]),
+    ("tray_opened", &[]),
+    ("autotype_used", &[]),
+    ("hotkey_used", &[]),
+];
+
+fn allowed_fields(name: &str) -> Option<&'static [&'static str]> {
+    EVENTS
+        .iter()
+        .find(|(event, _)| *event == name)
+        .map(|(_, fields)| *fields)
+}
+
+fn page_url(screen: &str) -> String {
+    let is_screen_name = screen.len() <= MAX_SCREEN_LEN
+        && screen
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if is_screen_name {
+        format!("/{screen}")
+    } else {
+        "/".to_string()
+    }
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct QueuedEvent {
+    id: String,
+    name: String,
+    data: BTreeMap<String, u64>,
+    url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    #[serde(default)]
+    umami_url: String,
+    #[serde(default)]
+    umami_website_id: String,
+    #[serde(default)]
+    queue: VecDeque<QueuedEvent>,
+}
+
+impl Default for Stored {
+    fn default() -> Self {
+        Stored {
+            enabled: enabled_by_default(),
+            umami_url: String::new(),
+            umami_website_id: String::new(),
+            queue: VecDeque::new(),
+        }
+    }
+}
+
+impl Stored {
+    fn sends(&self) -> bool {
+        self.enabled && !self.umami_url.is_empty() && !self.umami_website_id.is_empty()
+    }
+}
+
+struct Inner {
+    stored: Stored,
+    sending: bool,
+}
+
+pub(crate) struct Sender<'a> {
+    pub(crate) client: ClientKind,
+    pub(crate) app_version: &'a str,
+    pub(crate) install_id: String,
+}
+
+pub(crate) struct Analytics {
+    path: PathBuf,
+    inner: Mutex<Option<Inner>>,
+}
+
+struct SenderClaim<'a>(&'a Analytics);
+
+impl Drop for SenderClaim<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.with(|inner| inner.sending = false);
+    }
+}
+
+fn load(path: &Path) -> Stored {
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn persist(path: &Path, stored: &Stored) -> Result<(), CoreError> {
+    let bytes = serde_json::to_vec_pretty(stored).map_err(|_| "serialization_error")?;
+    crate::vault::write_copy(SavedFile::Analytics, path, &bytes).map_err(map_vault_err)
+}
+
+fn event_request(
+    sender: &Sender<'_>,
+    base: &str,
+    website: &str,
+    event: &QueuedEvent,
+) -> HttpRequest {
+    let mut data: serde_json::Map<String, serde_json::Value> = event
+        .data
+        .iter()
+        .map(|(field, value)| (field.clone(), json!(value)))
+        .collect();
+    data.insert("install_id".to_string(), json!(sender.install_id));
+    let body = json!({
+        "type": "event",
+        "payload": {
+            "website": website,
+            "name": event.name,
+            "data": data,
+            "hostname": sender.client.analytics_hostname(),
+            "url": event.url,
+        },
+    });
+    HttpRequest {
+        method: "POST".to_string(),
+        url: join(&normalize_server(Some(base.to_string())), SEND_ROUTE),
+        headers: vec![
+            HttpHeader::new("User-Agent", sender.client.user_agent(sender.app_version)),
+            HttpHeader::new("Content-Type", "application/json"),
+        ],
+        body: Some(body.to_string().into_bytes()),
+    }
+}
+
+impl Analytics {
+    pub(crate) fn new(data_dir: &Path) -> Analytics {
+        Analytics {
+            path: data_dir.join(STATE_FILE),
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn with<T>(&self, change: impl FnOnce(&mut Inner) -> T) -> Result<T, CoreError> {
+        let mut guard = self.inner.lock().map_err(|_| "lock_error")?;
+        let inner = guard.get_or_insert_with(|| Inner {
+            stored: load(&self.path),
+            sending: false,
+        });
+        Ok(change(inner))
+    }
+
+    pub(crate) fn enabled(&self) -> Result<bool, CoreError> {
+        self.with(|inner| inner.stored.enabled)
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) -> Result<(), CoreError> {
+        self.with(|inner| {
+            inner.stored.enabled = enabled;
+            if !enabled {
+                inner.stored.queue.clear();
+            }
+            persist(&self.path, &inner.stored)
+        })?
+    }
+
+    pub(crate) fn set_config(&self, umami_url: &str, website_id: &str) -> Result<(), CoreError> {
+        self.with(|inner| {
+            let (url, website) = (umami_url.trim(), website_id.trim());
+            if inner.stored.umami_url == url && inner.stored.umami_website_id == website {
+                return Ok(());
+            }
+            inner.stored.umami_url = url.to_string();
+            inner.stored.umami_website_id = website.to_string();
+            persist(&self.path, &inner.stored)
+        })?
+    }
+
+    pub(crate) fn track(
+        &self,
+        name: String,
+        data: HashMap<String, u64>,
+        screen: &str,
+    ) -> Result<(), CoreError> {
+        let Some(fields) = allowed_fields(&name) else {
+            return Ok(());
+        };
+        self.with(|inner| {
+            if !inner.stored.sends() {
+                return Ok(());
+            }
+            let data = data
+                .into_iter()
+                .filter(|(field, _)| fields.contains(&field.as_str()))
+                .collect();
+            inner.stored.queue.push_back(QueuedEvent {
+                id: Uuid::new_v4().to_string(),
+                name,
+                data,
+                url: page_url(screen),
+            });
+            while inner.stored.queue.len() > QUEUE_CAP {
+                inner.stored.queue.pop_front();
+            }
+            persist(&self.path, &inner.stored)
+        })?
+    }
+
+    fn claim_sender(&self) -> Result<Option<SenderClaim<'_>>, CoreError> {
+        let claimed = self.with(|inner| !std::mem::replace(&mut inner.sending, true))?;
+        Ok(claimed.then_some(SenderClaim(self)))
+    }
+
+    pub(crate) fn flush(&self, http: &dyn Http, sender: &Sender<'_>) -> Result<(), CoreError> {
+        let Some(_claim) = self.claim_sender()? else {
+            return Ok(());
+        };
+        loop {
+            let next = self.with(|inner| {
+                let stored = &inner.stored;
+                if !stored.sends() {
+                    return None;
+                }
+                let event = stored.queue.front()?;
+                let request =
+                    event_request(sender, &stored.umami_url, &stored.umami_website_id, event);
+                Some((event.id.clone(), request))
+            })?;
+            let Some((sent_id, request)) = next else {
+                return Ok(());
+            };
+            match http.send(request) {
+                Err(HttpError::Cancelled) => return Err("cancelled".into()),
+                Err(HttpError::Unreachable) => return Err(SEND_FAILED_ERR.into()),
+                Ok(response) if !(200..300).contains(&response.status) => {
+                    return Err(SEND_FAILED_ERR.into())
+                }
+                Ok(_) => {}
+            }
+            self.with(|inner| {
+                let before = inner.stored.queue.len();
+                inner.stored.queue.retain(|event| event.id != sent_id);
+                if inner.stored.queue.len() == before {
+                    return Ok(());
+                }
+                persist(&self.path, &inner.stored)
+            })??;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use serde_json::Value;
+
+    use super::*;
+    use crate::core::Core;
+    use crate::host::{DeviceInfo, HostConfig};
+    use crate::http::fake::{plain, FakeHttp};
+    use crate::http::HttpResponse;
+    use crate::vault::{save_faults, SaveStep};
+
+    const UMAMI: &str = "https://stats.example.test";
+
+    fn host_in(dir: &Path, client: ClientKind) -> HostConfig {
+        HostConfig {
+            client,
+            data_dir: dir.to_path_buf(),
+            app_version: "3.4.5".to_string(),
+            device: DeviceInfo {
+                hostname: "host.example.test".to_string(),
+                os_version: "Test OS 1".to_string(),
+                arch: "x86_64".to_string(),
+            },
+        }
+    }
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        core: Arc<Core>,
+        website: String,
+    }
+
+    impl Setup {
+        fn stored(&self) -> Value {
+            serde_json::from_slice(&std::fs::read(self.dir.path().join(STATE_FILE)).unwrap())
+                .unwrap()
+        }
+
+        fn reopened(&self) -> Core {
+            Core::new(host_in(self.dir.path(), ClientKind::Desktop))
+        }
+    }
+
+    fn config_answer(url: &str, website: &str) -> FakeHttp {
+        let body = json!({ "umami_url": url, "umami_website_id": website }).to_string();
+        FakeHttp::answering(move |_| Ok(plain(200, &body)))
+    }
+
+    fn unconfigured(client: ClientKind) -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(host_in(dir.path(), client)));
+        Setup {
+            dir,
+            core,
+            website: Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn configured(client: ClientKind) -> Setup {
+        let setup = unconfigured(client);
+        setup
+            .core
+            .fetch_config(&config_answer(&format!("{UMAMI}/"), &setup.website))
+            .unwrap();
+        setup
+    }
+
+    fn ok() -> Result<HttpResponse, HttpError> {
+        Ok(plain(200, "{}"))
+    }
+
+    fn recorder() -> FakeHttp {
+        FakeHttp::answering(|_| ok())
+    }
+
+    fn track_on(core: &Core, name: &str, data: &[(&str, u64)], screen: &str) {
+        let data = data.iter().map(|(f, v)| (f.to_string(), *v)).collect();
+        core.analytics_track(name.to_string(), data, screen.to_string())
+            .unwrap();
+    }
+
+    fn track(core: &Core, name: &str, data: &[(&str, u64)]) {
+        track_on(core, name, data, "main");
+    }
+
+    fn track_sync(core: &Core, pulled: u64) {
+        track(core, "sync_completed", &[("pulled", pulled)]);
+    }
+
+    fn bodies(http: &FakeHttp) -> Vec<Value> {
+        http.sent()
+            .iter()
+            .map(|r| serde_json::from_slice(r.body.as_deref().unwrap()).unwrap())
+            .collect()
+    }
+
+    fn pulled(http: &FakeHttp) -> Vec<u64> {
+        bodies(http)
+            .iter()
+            .map(|b| b["payload"]["data"]["pulled"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn keys(value: &Value) -> BTreeSet<String> {
+        value.as_object().unwrap().keys().cloned().collect()
+    }
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn after_first_send(
+        then: impl Fn() + Send + Sync + 'static,
+    ) -> impl Fn(&HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync + 'static {
+        let first = AtomicBool::new(true);
+        move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                then();
+            }
+            ok()
+        }
+    }
+
+    #[test]
+    fn each_event_keeps_only_its_allowed_fields() {
+        let s = configured(ClientKind::Desktop);
+        let offered = [
+            ("pulled", 1),
+            ("pushed", 2),
+            ("deleted", 3),
+            ("count", 4),
+            ("install_id", 5),
+            ("label", 6),
+        ];
+        for (name, _) in EVENTS {
+            track(&s.core, name, &offered);
+        }
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+
+        let install_id = json!(s.core.install_state().unwrap().install_id);
+        let sent = bodies(&http);
+        assert_eq!(sent.len(), EVENTS.len());
+        for (body, (name, fields)) in sent.iter().zip(EVENTS) {
+            let payload = &body["payload"];
+            assert_eq!(payload["name"], name);
+            let mut expected = serde_json::Map::new();
+            for (field, value) in offered {
+                if fields.contains(&field) {
+                    expected.insert(field.to_string(), json!(value));
+                }
+            }
+            expected.insert("install_id".to_string(), install_id.clone());
+            assert_eq!(payload["data"], Value::Object(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_event_is_dropped() {
+        let s = configured(ClientKind::Desktop);
+        track(&s.core, "secret_revealed", &[]);
+        track(&s.core, "App_Opened", &[]);
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert!(http.sent().is_empty());
+    }
+
+    #[test]
+    fn the_queue_keeps_the_newest_200_events() {
+        let s = configured(ClientKind::Desktop);
+        for n in 0..205 {
+            track_sync(&s.core, n);
+        }
+        assert_eq!(s.stored()["queue"].as_array().unwrap().len(), 200);
+
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert_eq!(pulled(&http), (5..205).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_event_tracked_during_a_send_is_not_lost() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+        let core = Arc::clone(&s.core);
+        let http = FakeHttp::answering(after_first_send(move || track_sync(&core, 1)));
+
+        s.core.analytics_flush(&http).unwrap();
+
+        assert_eq!(pulled(&http), vec![0, 1]);
+        assert!(s.stored()["queue"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_finished_send_removes_only_the_event_it_sent() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+        let core = Arc::clone(&s.core);
+        let http = FakeHttp::answering(after_first_send(move || {
+            for n in 1..=200 {
+                track_sync(&core, n);
+            }
+        }));
+
+        s.core.analytics_flush(&http).unwrap();
+
+        assert_eq!(pulled(&http), (0..=200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_one_sender_drains_the_queue() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+        track_sync(&s.core, 1);
+        let core = Arc::clone(&s.core);
+        let second = Arc::new(recorder());
+        let second_sender = Arc::clone(&second);
+        let http = FakeHttp::answering(after_first_send(move || {
+            core.analytics_flush(second_sender.as_ref()).unwrap();
+        }));
+
+        s.core.analytics_flush(&http).unwrap();
+
+        assert!(second.sent().is_empty());
+        assert_eq!(pulled(&http), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_new_sender_may_start_after_the_last_one_finished() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+        let down = FakeHttp::answering(|_| Err(HttpError::Unreachable));
+        assert_eq!(
+            s.core.analytics_flush(&down).unwrap_err().code(),
+            "analytics_send_failed"
+        );
+
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert_eq!(pulled(&http), vec![0]);
+    }
+
+    #[test]
+    fn a_failed_send_keeps_the_event_and_stops_the_flush() {
+        for (answer, expected) in [
+            (Err(HttpError::Cancelled), "cancelled"),
+            (Err(HttpError::Unreachable), "analytics_send_failed"),
+            (Ok(plain(503, "{}")), "analytics_send_failed"),
+        ] {
+            let s = configured(ClientKind::Desktop);
+            track_sync(&s.core, 0);
+            track_sync(&s.core, 1);
+            let failing = FakeHttp::answering(move |_| answer.clone());
+            assert_eq!(
+                s.core.analytics_flush(&failing).unwrap_err().code(),
+                expected
+            );
+            assert_eq!(failing.sent().len(), 1);
+
+            let http = recorder();
+            s.core.analytics_flush(&http).unwrap();
+            assert_eq!(pulled(&http), vec![0, 1]);
+        }
+    }
+
+    #[test]
+    fn analytics_is_on_by_default() {
+        let s = unconfigured(ClientKind::Desktop);
+        assert!(s.core.analytics_enabled().unwrap());
+
+        std::fs::write(s.dir.path().join(STATE_FILE), r#"{"queue":[]}"#).unwrap();
+        assert!(s.reopened().analytics_enabled().unwrap());
+    }
+
+    #[test]
+    fn turning_analytics_off_drops_the_queue_and_is_kept() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+
+        s.core.analytics_set_enabled(false).unwrap();
+        track_sync(&s.core, 1);
+
+        assert!(!s.core.analytics_enabled().unwrap());
+        assert_eq!(s.stored()["enabled"], false);
+        assert!(s.stored()["queue"].as_array().unwrap().is_empty());
+        assert!(!s.reopened().analytics_enabled().unwrap());
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert!(http.sent().is_empty());
+
+        s.core.analytics_set_enabled(true).unwrap();
+        track_sync(&s.core, 2);
+        s.core.analytics_flush(&http).unwrap();
+        assert_eq!(pulled(&http), vec![2]);
+    }
+
+    #[test]
+    fn turning_analytics_off_stops_sending_even_when_the_file_write_fails() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+
+        save_faults::fail_once_at(SavedFile::Analytics, SaveStep::Write);
+        assert_eq!(
+            s.core.analytics_set_enabled(false).unwrap_err().code(),
+            "io_error"
+        );
+
+        assert!(!s.core.analytics_enabled().unwrap());
+        track_sync(&s.core, 1);
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert!(http.sent().is_empty());
+    }
+
+    #[test]
+    fn a_send_that_finishes_after_the_opt_out_restores_nothing() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+        track_sync(&s.core, 1);
+        let core = Arc::clone(&s.core);
+        let http = FakeHttp::answering(after_first_send(move || {
+            core.analytics_set_enabled(false).unwrap();
+        }));
+
+        s.core.analytics_flush(&http).unwrap();
+
+        assert_eq!(pulled(&http), vec![0]);
+        assert!(!s.core.analytics_enabled().unwrap());
+        assert_eq!(s.stored()["enabled"], false);
+        assert!(s.stored()["queue"].as_array().unwrap().is_empty());
+        let reopened = s.reopened();
+        assert!(!reopened.analytics_enabled().unwrap());
+    }
+
+    #[test]
+    fn the_state_file_holds_only_the_flag_the_config_and_the_queue() {
+        let s = configured(ClientKind::Desktop);
+        s.core.vault_create(Uuid::new_v4().to_string()).unwrap();
+        track(&s.core, "codes_imported", &[("count", 3), ("label", 1)]);
+        track(&s.core, "code_copied", &[]);
+
+        let stored = s.stored();
+        assert_eq!(
+            keys(&stored),
+            set(&["enabled", "umami_url", "umami_website_id", "queue"])
+        );
+        assert_eq!(stored["enabled"], true);
+        assert_eq!(stored["umami_url"], format!("{UMAMI}/"));
+        assert_eq!(stored["umami_website_id"], s.website.as_str());
+        let queue = stored["queue"].as_array().unwrap();
+        assert_eq!(queue.len(), 2);
+        for event in queue {
+            assert_eq!(keys(event), set(&["id", "name", "data", "url"]));
+            Uuid::parse_str(event["id"].as_str().unwrap()).unwrap();
+            assert_eq!(event["url"], "/main");
+        }
+        assert_eq!(queue[0]["name"], "codes_imported");
+        assert_eq!(queue[0]["data"], json!({ "count": 3 }));
+        assert_eq!(queue[1]["data"], json!({}));
+        assert_ne!(queue[0]["id"], queue[1]["id"]);
+    }
+
+    #[test]
+    fn the_payload_and_user_agent_are_the_clients() {
+        for (client, hostname, agent) in [
+            (ClientKind::Desktop, "desktop", "CodeSheshDesktop/3.4.5"),
+            (ClientKind::Android, "android", "CodeSheshAndroid/3.4.5"),
+        ] {
+            let s = configured(client);
+            track_on(
+                &s.core,
+                "sync_completed",
+                &[("pulled", 1), ("pushed", 2), ("deleted", 3)],
+                "settings",
+            );
+            let http = recorder();
+            s.core.analytics_flush(&http).unwrap();
+
+            let sent = http.sent();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, "POST");
+            assert_eq!(sent[0].url, format!("{UMAMI}/api/send"));
+            assert_eq!(
+                sent[0].headers,
+                vec![
+                    HttpHeader::new("User-Agent", agent),
+                    HttpHeader::new("Content-Type", "application/json"),
+                ]
+            );
+            assert_eq!(
+                bodies(&http)[0],
+                json!({
+                    "type": "event",
+                    "payload": {
+                        "website": s.website,
+                        "name": "sync_completed",
+                        "data": {
+                            "pulled": 1,
+                            "pushed": 2,
+                            "deleted": 3,
+                            "install_id": s.core.install_state().unwrap().install_id,
+                        },
+                        "hostname": hostname,
+                        "url": "/settings",
+                    },
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_screen_that_is_not_a_screen_name_is_sent_as_the_root() {
+        let s = configured(ClientKind::Desktop);
+        let too_long = "a".repeat(MAX_SCREEN_LEN + 1);
+        for screen in ["", "Main", "main page", "main/edit", "main?x=1", &too_long] {
+            track_on(&s.core, "app_opened", &[], screen);
+        }
+        track_on(&s.core, "app_opened", &[], "add-chooser_2");
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+
+        let urls: Vec<Value> = bodies(&http)
+            .iter()
+            .map(|b| b["payload"]["url"].clone())
+            .collect();
+        assert_eq!(
+            urls,
+            vec!["/", "/", "/", "/", "/", "/", "/add-chooser_2"]
+                .into_iter()
+                .map(Value::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_umami_address_and_website_come_from_the_config_route() {
+        let s = unconfigured(ClientKind::Android);
+        track(&s.core, "app_opened", &[]);
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert!(http.sent().is_empty());
+
+        let config = config_answer(&format!(" {UMAMI}/ "), &format!(" {} ", s.website));
+        s.core.fetch_config(&config).unwrap();
+        assert!(config.sent()[0].url.ends_with("/api/v1/android/config"));
+        track(&s.core, "app_opened", &[]);
+        s.core.analytics_flush(&http).unwrap();
+        let sent = http.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].url, format!("{UMAMI}/api/send"));
+        assert_eq!(bodies(&http)[0]["payload"]["website"], s.website.as_str());
+
+        let reopened = s.reopened();
+        track(&reopened, "app_opened", &[]);
+        reopened.analytics_flush(&http).unwrap();
+        assert_eq!(http.sent().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_config_stops_sending() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+        s.core.fetch_config(&config_answer("", "")).unwrap();
+        track_sync(&s.core, 1);
+
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert!(http.sent().is_empty());
+        assert_eq!(s.stored()["umami_url"], "");
+    }
+
+    #[test]
+    fn the_install_id_is_the_cores_install_state() {
+        let s = configured(ClientKind::Desktop);
+        track(&s.core, "app_opened", &[]);
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        let before_vault = bodies(&http)[0]["payload"]["data"]["install_id"].clone();
+
+        s.core.vault_create(Uuid::new_v4().to_string()).unwrap();
+        let header = crate::vault::read_install_header(&s.dir.path().join("shesh.vault"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(before_vault, header.install_id.as_str());
+
+        let reopened = s.reopened();
+        track(&reopened, "app_opened", &[]);
+        reopened.analytics_flush(&http).unwrap();
+        assert_eq!(
+            bodies(&http)[1]["payload"]["data"]["install_id"],
+            header.install_id.as_str()
+        );
+    }
+}

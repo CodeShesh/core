@@ -517,6 +517,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 pub(crate) enum SavedFile {
     Backup,
     Vault,
+    Analytics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,7 +603,7 @@ fn replace_file(file: SavedFile, tmp: &Path, target: &Path, bytes: &[u8]) -> std
     save_step(file, SaveStep::Rename, || std::fs::rename(tmp, target))
 }
 
-fn write_copy(file: SavedFile, target: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+pub(crate) fn write_copy(file: SavedFile, target: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let tmp = with_suffix(target, ".tmp");
     if let Err(e) = replace_file(file, &tmp, target, bytes) {
         let _ = std::fs::remove_file(&tmp);
@@ -613,8 +614,8 @@ fn write_copy(file: SavedFile, target: &Path, bytes: &[u8]) -> Result<(), VaultE
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     save_step(file, SaveStep::SyncDir, || sync_dir(dir)).map_err(|e| match file {
-        SavedFile::Backup => VaultError::Io(e),
         SavedFile::Vault => VaultError::NotDurable(e),
+        SavedFile::Backup | SavedFile::Analytics => VaultError::Io(e),
     })
 }
 

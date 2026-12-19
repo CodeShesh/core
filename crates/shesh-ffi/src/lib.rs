@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use shesh_core::dto::{
@@ -180,6 +181,27 @@ impl Core {
 
     pub fn fetch_config(&self, http: Arc<dyn Http>) -> Result<ConfigDto, CoreError> {
         self.0.fetch_config(http.as_ref())
+    }
+
+    pub fn analytics_track(
+        &self,
+        name: String,
+        data: HashMap<String, u64>,
+        screen: String,
+    ) -> Result<(), CoreError> {
+        self.0.analytics_track(name, data, screen)
+    }
+
+    pub fn analytics_flush(&self, http: Arc<dyn Http>) -> Result<(), CoreError> {
+        self.0.analytics_flush(http.as_ref())
+    }
+
+    pub fn analytics_set_enabled(&self, enabled: bool) -> Result<(), CoreError> {
+        self.0.analytics_set_enabled(enabled)
+    }
+
+    pub fn analytics_enabled(&self) -> Result<bool, CoreError> {
+        self.0.analytics_enabled()
     }
 
     pub fn link_start(

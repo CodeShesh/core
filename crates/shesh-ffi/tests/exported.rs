@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rand::distributions::{Alphanumeric, DistString};
@@ -213,4 +214,47 @@ fn a_cancelled_request_returns_the_cancelled_code() {
     let error = core.fetch_config(http).unwrap_err();
 
     assert_eq!(error.code(), "cancelled");
+}
+
+#[test]
+fn analytics_events_are_tracked_and_sent_through_the_apps_http_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_in(&dir);
+    let website = random_password();
+    let http = FakeHttp::answering(Ok(HttpResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: format!(
+            r#"{{"umami_url":"https://stats.example.test","umami_website_id":"{website}"}}"#
+        )
+        .into_bytes(),
+    }));
+    core.fetch_config(http.clone()).unwrap();
+    assert!(core.analytics_enabled().unwrap());
+
+    core.analytics_track(
+        "codes_imported".to_string(),
+        HashMap::from([("count".to_string(), 2), ("label".to_string(), 7)]),
+        "main".to_string(),
+    )
+    .unwrap();
+    core.analytics_flush(http.clone()).unwrap();
+
+    let sent = http.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].url, "https://stats.example.test/api/send");
+    assert_eq!(sent[1].header("User-Agent"), Some("CodeSheshAndroid/3.4.5"));
+    let body = String::from_utf8(sent[1].body.clone().unwrap()).unwrap();
+    assert!(body.contains(&format!(r#""website":"{website}""#)));
+    assert!(body.contains(r#""name":"codes_imported""#));
+    assert!(body.contains(r#""count":2"#));
+    assert!(!body.contains("label"));
+    assert!(body.contains(&core.install_state().unwrap().install_id));
+
+    core.analytics_set_enabled(false).unwrap();
+    assert!(!core.analytics_enabled().unwrap());
+    core.analytics_track("app_opened".to_string(), HashMap::new(), "main".to_string())
+        .unwrap();
+    core.analytics_flush(http.clone()).unwrap();
+    assert_eq!(http.sent().len(), 2);
 }
