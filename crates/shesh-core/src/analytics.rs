@@ -20,7 +20,9 @@ const SEND_ROUTE: &str = "/api/send";
 
 const SEND_FAILED_ERR: &str = "analytics_send_failed";
 
-const MAX_SCREEN_LEN: usize = 32;
+const SCREENS: [&str; 9] = [
+    "firstrun", "connect", "create", "unlock", "main", "edit", "settings", "phones", "account",
+];
 
 const EVENTS: [(&str, &[&str]); 13] = [
     ("app_opened", &[]),
@@ -46,11 +48,7 @@ fn allowed_fields(name: &str) -> Option<&'static [&'static str]> {
 }
 
 fn page_url(screen: &str) -> String {
-    let is_screen_name = screen.len() <= MAX_SCREEN_LEN
-        && screen
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
-    if is_screen_name {
+    if SCREENS.contains(&screen) {
         format!("/{screen}")
     } else {
         "/".to_string()
@@ -101,6 +99,7 @@ impl Stored {
 struct Inner {
     stored: Stored,
     sending: bool,
+    file_unreadable: bool,
 }
 
 pub(crate) struct Sender<'a> {
@@ -122,11 +121,20 @@ impl Drop for SenderClaim<'_> {
     }
 }
 
-fn load(path: &Path) -> Stored {
-    std::fs::read(path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default()
+fn load(path: &Path) -> Inner {
+    let read = match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Stored::default()),
+        Err(_) => None,
+        Ok(raw) => serde_json::from_slice(&raw).ok(),
+    };
+    Inner {
+        file_unreadable: read.is_none(),
+        stored: read.unwrap_or(Stored {
+            enabled: false,
+            ..Stored::default()
+        }),
+        sending: false,
+    }
 }
 
 fn persist(path: &Path, stored: &Stored) -> Result<(), CoreError> {
@@ -177,10 +185,7 @@ impl Analytics {
 
     fn with<T>(&self, change: impl FnOnce(&mut Inner) -> T) -> Result<T, CoreError> {
         let mut guard = self.inner.lock().map_err(|_| "lock_error")?;
-        let inner = guard.get_or_insert_with(|| Inner {
-            stored: load(&self.path),
-            sending: false,
-        });
+        let inner = guard.get_or_insert_with(|| load(&self.path));
         Ok(change(inner))
     }
 
@@ -190,22 +195,30 @@ impl Analytics {
 
     pub(crate) fn set_enabled(&self, enabled: bool) -> Result<(), CoreError> {
         self.with(|inner| {
-            inner.stored.enabled = enabled;
-            if !enabled {
+            if enabled {
+                let next = Stored {
+                    enabled,
+                    ..inner.stored.clone()
+                };
+                persist(&self.path, &next)?;
+                inner.stored = next;
+            } else {
+                inner.stored.enabled = enabled;
                 inner.stored.queue.clear();
+                persist(&self.path, &inner.stored)?;
             }
-            persist(&self.path, &inner.stored)
+            inner.file_unreadable = false;
+            Ok(())
         })?
     }
 
     pub(crate) fn set_config(&self, umami_url: &str, website_id: &str) -> Result<(), CoreError> {
         self.with(|inner| {
-            let (url, website) = (umami_url.trim(), website_id.trim());
-            if inner.stored.umami_url == url && inner.stored.umami_website_id == website {
+            inner.stored.umami_url = umami_url.trim().to_string();
+            inner.stored.umami_website_id = website_id.trim().to_string();
+            if inner.file_unreadable {
                 return Ok(());
             }
-            inner.stored.umami_url = url.to_string();
-            inner.stored.umami_website_id = website.to_string();
             persist(&self.path, &inner.stored)
         })?
     }
@@ -242,7 +255,7 @@ impl Analytics {
 
     fn claim_sender(&self) -> Result<Option<SenderClaim<'_>>, CoreError> {
         let claimed = self.with(|inner| !std::mem::replace(&mut inner.sending, true))?;
-        Ok(claimed.then_some(SenderClaim(self)))
+        Ok(claimed.then(|| SenderClaim(self)))
     }
 
     pub(crate) fn flush(&self, http: &dyn Http, sender: &Sender<'_>) -> Result<(), CoreError> {
@@ -503,14 +516,17 @@ mod tests {
         track_sync(&s.core, 1);
         let core = Arc::clone(&s.core);
         let second = Arc::new(recorder());
-        let second_sender = Arc::clone(&second);
+        let third = Arc::new(recorder());
+        let (second_sender, third_sender) = (Arc::clone(&second), Arc::clone(&third));
         let http = FakeHttp::answering(after_first_send(move || {
             core.analytics_flush(second_sender.as_ref()).unwrap();
+            core.analytics_flush(third_sender.as_ref()).unwrap();
         }));
 
         s.core.analytics_flush(&http).unwrap();
 
         assert!(second.sent().is_empty());
+        assert!(third.sent().is_empty());
         assert_eq!(pulled(&http), vec![0, 1]);
     }
 
@@ -700,24 +716,37 @@ mod tests {
     #[test]
     fn a_screen_that_is_not_a_screen_name_is_sent_as_the_root() {
         let s = configured(ClientKind::Desktop);
-        let too_long = "a".repeat(MAX_SCREEN_LEN + 1);
-        for screen in ["", "Main", "main page", "main/edit", "main?x=1", &too_long] {
+        let others = [
+            "",
+            "work-account",
+            "github",
+            "Main",
+            "main page",
+            "main/edit",
+            "main?x=1",
+        ];
+        for screen in others.iter().chain(SCREENS.iter()) {
             track_on(&s.core, "app_opened", &[], screen);
         }
-        track_on(&s.core, "app_opened", &[], "add-chooser_2");
         let http = recorder();
         s.core.analytics_flush(&http).unwrap();
 
-        let urls: Vec<Value> = bodies(&http)
+        let urls: Vec<String> = bodies(&http)
             .iter()
-            .map(|b| b["payload"]["url"].clone())
+            .map(|b| b["payload"]["url"].as_str().unwrap().to_string())
             .collect();
+        let expected: Vec<String> = others
+            .iter()
+            .map(|_| "/".to_string())
+            .chain(SCREENS.iter().map(|screen| format!("/{screen}")))
+            .collect();
+        assert_eq!(urls, expected);
         assert_eq!(
-            urls,
-            vec!["/", "/", "/", "/", "/", "/", "/add-chooser_2"]
-                .into_iter()
-                .map(Value::from)
-                .collect::<Vec<_>>()
+            SCREENS,
+            [
+                "firstrun", "connect", "create", "unlock", "main", "edit", "settings", "phones",
+                "account"
+            ]
         );
     }
 
@@ -779,5 +808,98 @@ mod tests {
             bodies(&http)[1]["payload"]["data"]["install_id"],
             header.install_id.as_str()
         );
+    }
+
+    #[test]
+    fn turning_analytics_on_waits_for_the_file_write() {
+        let s = configured(ClientKind::Desktop);
+        s.core.analytics_set_enabled(false).unwrap();
+
+        save_faults::fail_once_at(SavedFile::Analytics, SaveStep::Write);
+        assert_eq!(
+            s.core.analytics_set_enabled(true).unwrap_err().code(),
+            "io_error"
+        );
+
+        assert!(!s.core.analytics_enabled().unwrap());
+        assert_eq!(s.stored()["enabled"], false);
+        track_sync(&s.core, 0);
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert!(http.sent().is_empty());
+    }
+
+    #[test]
+    fn a_config_that_failed_to_save_is_saved_by_the_next_fetch() {
+        let s = unconfigured(ClientKind::Desktop);
+        let answer = config_answer(UMAMI, &s.website);
+
+        save_faults::fail_once_at(SavedFile::Analytics, SaveStep::Write);
+        s.core.fetch_config(&answer).unwrap();
+        assert!(!s.dir.path().join(STATE_FILE).exists());
+
+        s.core.fetch_config(&answer).unwrap();
+        assert_eq!(s.stored()["umami_url"], UMAMI);
+        assert_eq!(s.stored()["umami_website_id"], s.website.as_str());
+        let reopened = s.reopened();
+        track(&reopened, "app_opened", &[]);
+        let http = recorder();
+        reopened.analytics_flush(&http).unwrap();
+        assert_eq!(http.sent()[0].url, format!("{UMAMI}/api/send"));
+    }
+
+    fn opted_out_file(website: &str) -> Vec<u8> {
+        let mut saved = json!({
+            "enabled": false,
+            "umami_url": UMAMI,
+            "umami_website_id": website,
+            "queue": [],
+        })
+        .to_string()
+        .into_bytes();
+        saved.truncate(saved.len() - 1);
+        saved
+    }
+
+    fn assert_nothing_is_sent_or_saved(s: &Setup) {
+        s.core
+            .fetch_config(&config_answer(UMAMI, &s.website))
+            .unwrap();
+        track(&s.core, "app_opened", &[]);
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+
+        assert!(!s.core.analytics_enabled().unwrap());
+        assert!(http.sent().is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_state_file_turns_sending_off_until_the_user_chooses() {
+        let s = unconfigured(ClientKind::Desktop);
+        let path = s.dir.path().join(STATE_FILE);
+        let saved = opted_out_file(&s.website);
+        std::fs::write(&path, &saved).unwrap();
+
+        assert_nothing_is_sent_or_saved(&s);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        s.core.analytics_set_enabled(true).unwrap();
+        assert_eq!(s.stored()["enabled"], true);
+        assert_eq!(s.stored()["umami_url"], UMAMI);
+        track(&s.core, "app_opened", &[]);
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert_eq!(http.sent().len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_state_file_turns_sending_off_and_is_left_alone() {
+        let s = unconfigured(ClientKind::Desktop);
+        let path = s.dir.path().join(STATE_FILE);
+        std::fs::create_dir(&path).unwrap();
+
+        assert_nothing_is_sent_or_saved(&s);
+        assert!(path.is_dir());
+        assert!(!s.dir.path().join(format!("{STATE_FILE}.tmp")).exists());
     }
 }
