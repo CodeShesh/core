@@ -23,8 +23,6 @@ const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
 const UPDATE_REQUIRED_ERR: &str = "app_update_required";
 
-const ACCOUNT_DENIED_ERR: &str = "account_access_denied";
-
 pub(super) const CANCELLED_ERR: &str = "cancelled";
 
 const SKIPPED_ERR: &str = "operation_skipped";
@@ -287,6 +285,7 @@ enum RefreshOutcome {
         server_public_key: Option<String>,
     },
     Unlinked,
+    Suspended(&'static str),
     Refused,
     Unreachable,
     Downgraded,
@@ -320,6 +319,9 @@ fn refresh_token(
         } else {
             RefreshOutcome::Refused
         };
+    }
+    if let Some(code) = sync::account_suspension(Some(status), &body) {
+        return RefreshOutcome::Suspended(code);
     }
     if !(200..300).contains(&status) {
         return RefreshOutcome::Refused;
@@ -654,13 +656,16 @@ impl Core {
     fn apply_account_denied(&self, op: &Operation) -> Result<(), CoreError> {
         let mut state = op.current_state()?;
         state.denials += 1;
-        let v = state.vault.as_ref().ok_or("locked")?;
-        if !crate::policy::requires_server_check(v.client_policy()) {
-            return Ok(());
-        }
-        let mut next = v.clone();
+        let mut next = state.vault.as_ref().ok_or("locked")?.clone();
         Restriction::Denied.apply(&mut next, now_unix() as i64);
         commit_restricted(&mut state, Restriction::Denied, next)
+    }
+
+    fn suspended_code(&self, op: &Operation, code: &str) -> CoreError {
+        match self.apply_account_denied(op) {
+            Ok(()) => code.into(),
+            Err(e) => e,
+        }
     }
 
     fn persist_refresh(
@@ -710,6 +715,7 @@ impl Core {
     ) -> Result<Option<RunStop>, CoreError> {
         match failure {
             HttpErr::Unlinked => self.sync_unlinked(op).map(|_| None),
+            HttpErr::Suspended(code) => Err(self.suspended_code(op, code)),
             HttpErr::Cancelled => Ok(Some(RunStop::Cancelled)),
             HttpErr::TransportKeyRequired => {
                 report
@@ -927,6 +933,7 @@ impl Core {
         ) {
             Ok(me) => Ok(user_id_of(&me)),
             Err(ApiErr::Detail(code)) => Err(code.into()),
+            Err(ApiErr::Suspended(code)) => Err(code.into()),
             Err(ApiErr::Network) => Err(NETWORK_ERR.into()),
             Err(ApiErr::Cancelled) => Err(op.cancelled()),
             Err(_) => Err("request_failed".into()),
@@ -934,7 +941,7 @@ impl Core {
     }
 
     pub fn link_poll(&self, http: &dyn Http) -> Result<LinkPollDto, CoreError> {
-        let (op, server, token, install_id, private_key) = {
+        let (op, server, token, install_id, private_key, relink) = {
             let mut state = self.lock_state()?;
             let v = state.vault.as_ref().ok_or("locked")?;
             let pl = v.pending_link().ok_or("no_pending_link")?;
@@ -953,6 +960,7 @@ impl Core {
                 pl.token.clone(),
                 pl.install_id.clone(),
                 pl.transport_private_key.clone(),
+                v.is_linked(),
             )
         };
 
@@ -975,6 +983,14 @@ impl Core {
             HttpError::Unreachable => NETWORK_ERR.into(),
         })?;
         if !(200..300).contains(&resp.status) {
+            let text = String::from_utf8_lossy(&resp.body);
+            if let Some(code) = sync::account_suspension(Some(resp.status), &text) {
+                return Err(if relink {
+                    self.suspended_code(&op, code)
+                } else {
+                    code.into()
+                });
+            }
             if says_account_mismatch(&resp.body) {
                 self.settle_pending_link(&token, |_| None)?;
                 return Err(LINK_ACCOUNT_MISMATCH_ERR.into());
@@ -1198,7 +1214,7 @@ impl Core {
 
     fn sync_now_inner(&self, http: &dyn Http) -> Result<SyncReport, CoreError> {
         let mut report = SyncReport::default();
-        let (op, server, mut token, last_sync_at, wants_id_map, tp) = {
+        let (op, server, mut token, last_sync_at, wants_id_map, mut tp) = {
             let mut state = self.lock_state()?;
             let (server, token) = link_snapshot(&state)?;
             let v = state.vault.as_ref().ok_or("locked")?;
@@ -1237,6 +1253,9 @@ impl Core {
                     server_public_key,
                 } => {
                     token = new_tok.clone();
+                    if let Some(key) = &server_public_key {
+                        tp.server_public_key = key.clone();
+                    }
                     self.persist_refresh(&op, new_tok, server_public_key)?;
                     match api_get_json(&client, &server, sync_route, &token, &tp) {
                         Ok(v) => v,
@@ -1248,10 +1267,8 @@ impl Core {
                             report.errors.push(UPDATE_REQUIRED_ERR.to_string());
                             return Ok(report);
                         }
-                        Err(HttpErr::AccountDenied) => {
-                            self.apply_account_denied(&op)?;
-                            report.errors.push(ACCOUNT_DENIED_ERR.to_string());
-                            return Ok(report);
+                        Err(HttpErr::Suspended(code)) => {
+                            return Err(self.suspended_code(&op, code));
                         }
                         Err(HttpErr::TransportDowngraded) => {
                             report.errors.push(TRANSPORT_ERR.to_string());
@@ -1272,6 +1289,9 @@ impl Core {
                 }
                 RefreshOutcome::Unlinked => {
                     return self.sync_unlinked(&op);
+                }
+                RefreshOutcome::Suspended(code) => {
+                    return Err(self.suspended_code(&op, code));
                 }
                 RefreshOutcome::Refused => {
                     op.current_state()?.needs_reauth = true;
@@ -1299,10 +1319,8 @@ impl Core {
                 report.errors.push(UPDATE_REQUIRED_ERR.to_string());
                 return Ok(report);
             }
-            Err(HttpErr::AccountDenied) => {
-                self.apply_account_denied(&op)?;
-                report.errors.push(ACCOUNT_DENIED_ERR.to_string());
-                return Ok(report);
+            Err(HttpErr::Suspended(code)) => {
+                return Err(self.suspended_code(&op, code));
             }
             Err(HttpErr::TransportKeyRequired) => {
                 report
@@ -1842,7 +1860,7 @@ impl Core {
         body: Option<&serde_json::Value>,
         answered: impl FnOnce(&mut State, &serde_json::Value),
     ) -> Result<serde_json::Value, CoreError> {
-        let (op, server, token, tp) = {
+        let (op, server, token, mut tp) = {
             let mut state = self.lock_state()?;
             let (server, token) = link_snapshot(&state)?;
             let tp = self.sealed_transport(&mut state)?;
@@ -1861,6 +1879,10 @@ impl Core {
                 net_observe(&mut *op.current_state()?, true);
                 Err(code.into())
             }
+            Err(ApiErr::Suspended(code)) => {
+                net_observe(&mut *op.current_state()?, true);
+                Err(self.suspended_code(&op, code))
+            }
             Err(ApiErr::Network) => {
                 net_observe(&mut *op.current_state()?, false);
                 Err("network_error".into())
@@ -1877,6 +1899,9 @@ impl Core {
                     token: new_token,
                     server_public_key,
                 } => {
+                    if let Some(key) = &server_public_key {
+                        tp.server_public_key = key.clone();
+                    }
                     self.persist_refresh(&op, new_token.clone(), server_public_key)?;
                     match send_api_once(&client, &server, method, path, &new_token, body, &tp) {
                         Ok(v) => {
@@ -1888,6 +1913,7 @@ impl Core {
                             Err(code.into())
                         }
                         Err(ApiErr::Unlinked) => Err(self.unlinked_code(&op)),
+                        Err(ApiErr::Suspended(code)) => Err(self.suspended_code(&op, code)),
                         Err(ApiErr::RelinkRequired) => {
                             Err(require_relink(&mut *op.current_state()?).into())
                         }
@@ -1899,6 +1925,7 @@ impl Core {
                     }
                 }
                 RefreshOutcome::Unlinked => Err(self.unlinked_code(&op)),
+                RefreshOutcome::Suspended(code) => Err(self.suspended_code(&op, code)),
                 RefreshOutcome::Refused => {
                     op.current_state()?.needs_reauth = true;
                     Err("reauth_required".into())
@@ -2946,20 +2973,26 @@ mod tests {
 
     #[test]
     fn a_denial_whose_save_failed_is_applied_and_held_until_a_save_succeeds() {
-        let account = linked(ClientKind::Desktop);
-        org_member(&account, &random_id());
-        let http = FakeHttp::answering(|_| {
-            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
-            Ok(plain(403, r#"{"detail":"account_suspended"}"#))
-        });
+        for suspension in SUSPENSIONS {
+            for server_check in [false, true] {
+                let (account, server) = org_linked(true);
+                synced(&account, server.granting_checked(&account, server_check));
+                let wire = account.wire.clone();
+                let http = FakeHttp::answering(move |req| {
+                    save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                    Ok(wire.sealed(req, 403, &json!({ "detail": suspension })))
+                });
 
-        assert_eq!(code(account.core.sync_now(&http, false)), "io_error");
+                assert_eq!(code(account.core.sync_now(&http, true)), "io_error");
 
-        held_across_a_lock_until_a_save_succeeds(&account, |core| {
-            with_vault(core, |v| {
-                v.server_denied() && v.org_collections().is_empty()
-            }) && !holds_shared_codes(core)
-        });
+                held_across_a_lock_until_a_save_succeeds(&account, |core| {
+                    with_vault(core, |v| {
+                        v.server_denied() && v.org_collections().is_empty()
+                    }) && !holds_shared_codes(core)
+                        && core.list_data().unwrap().credentials.is_empty()
+                });
+            }
+        }
     }
 
     #[test]
@@ -3783,50 +3816,6 @@ mod tests {
         assert_eq!(http.sent().len(), 3);
         assert!(!account.core.sync_now(&http, true).unwrap().skipped);
         assert_eq!(http.sent().len(), 6);
-    }
-
-    #[test]
-    fn a_denied_account_loses_its_organization_codes_only_when_the_policy_asks_for_a_check() {
-        for fail_closed in [false, true] {
-            let account = linked(ClientKind::Desktop);
-            add_local(&account.core, "Own");
-            account
-                .core
-                .edit(|v| {
-                    v.add_credential(credential("Shared", Some(random_id()), true));
-                    v.data_mut().org_collections.push(OrgCollection {
-                        id: random_id(),
-                        name: "Team".into(),
-                    });
-                    v.set_client_policy(fail_closed.then_some(StoredClientPolicy {
-                        payload: None,
-                        fail_closed: true,
-                    }));
-                    Ok(((), true))
-                })
-                .unwrap();
-            let http = FakeHttp::answering(|_| Ok(plain(403, r#"{"detail":"account_suspended"}"#)));
-
-            let report = account.core.sync_now(&http, false).unwrap();
-
-            assert_eq!(report.errors, ["account_access_denied"]);
-            let state = account.core.lock_state().unwrap();
-            let v = state.vault.as_ref().unwrap();
-            let left: Vec<&str> = v
-                .list_credentials()
-                .iter()
-                .map(|c| c.label.as_str())
-                .collect();
-            if fail_closed {
-                assert!(v.server_denied());
-                assert_eq!(left, ["Own"]);
-                assert!(v.org_collections().is_empty());
-            } else {
-                assert!(!v.server_denied());
-                assert_eq!(left.len(), 2);
-                assert_eq!(v.org_collections().len(), 1);
-            }
-        }
     }
 
     #[test]
@@ -5135,6 +5124,14 @@ mod tests {
             (Err(HttpError::Unreachable), NETWORK_ERR),
             (Ok(plain(503, "{}")), "request_failed"),
             (Ok(plain(401, "{}")), "request_failed"),
+            (
+                Ok(plain(403, r#"{"detail":"account_suspended"}"#)),
+                "account_suspended",
+            ),
+            (
+                Ok(plain(403, r#"{"detail":"organization_suspended"}"#)),
+                "organization_suspended",
+            ),
         ] {
             let account = linked(ClientKind::Desktop);
             with_two_codes(&account);
@@ -5149,6 +5146,7 @@ mod tests {
             assert!(account.core.pending_link().unwrap().is_some());
             assert_eq!(link_fields(&account.core), before);
             assert_eq!(labels(&account.core), ["Local", "Synced"]);
+            assert!(!with_vault(&account.core, |v| v.server_denied()));
         }
 
         let account = linked(ClientKind::Desktop);
@@ -5293,6 +5291,18 @@ mod tests {
 
         fn granting(&self, account: &Linked) -> Value {
             self.answer(account, "active", Some(&self.org_id))
+        }
+
+        fn granting_checked(&self, account: &Linked, server_check: bool) -> Value {
+            let mut body = self.granting(account);
+            if server_check {
+                body["policy"] = self.policy_for(
+                    &account.user_id,
+                    &self.org_id,
+                    json!({ "require_server_check": true, "offline_grace_hours": 1 }),
+                );
+            }
+            body
         }
 
         fn without_a_policy(&self, account: &Linked) -> Value {
@@ -5659,43 +5669,6 @@ mod tests {
                 v.client_policy().is_some_and(|p| p.fail_closed)
             }));
             assert!(!shared_visible(&account.core), "names org: {names_org}");
-        }
-    }
-
-    #[test]
-    fn an_export_while_the_codes_are_locked_leaves_out_the_shared_codes() {
-        for names_org in SERVER_NAMES_THE_ORG {
-            let (account, server) = org_linked(names_org);
-            let mut answer = server.granting(&account);
-            answer["policy"] = server.policy_for(
-                &account.user_id,
-                &server.org_id,
-                json!({ "require_server_check": true, "offline_grace_hours": 1 }),
-            );
-            synced(&account, answer);
-            let export = || {
-                let export = account
-                    .core
-                    .vault_export(
-                        Reauth::Password(account.password.clone()),
-                        "json".into(),
-                        None,
-                    )
-                    .unwrap();
-                let text = String::from_utf8(export.content).unwrap();
-                (export.count, text.contains("Shared"), text.contains("Own"))
-            };
-            assert_eq!(export(), (2, true, true));
-
-            account
-                .core
-                .edit(|v| {
-                    v.set_last_server_check(now_unix() as i64 - 2 * 3600);
-                    Ok(((), true))
-                })
-                .unwrap();
-
-            assert_eq!(export(), (1, false, true), "names org: {names_org}");
         }
     }
 
@@ -6292,5 +6265,408 @@ mod tests {
             stored(&core, &kept).unwrap().create_state(),
             CreateState::SentUnknown { .. }
         ));
+    }
+
+    const SUSPENSIONS: [&str; 2] = ["account_suspended", "organization_suspended"];
+
+    #[derive(Clone, Copy, Debug)]
+    enum AccountCall {
+        Sync,
+        Account,
+        Phones,
+    }
+
+    impl AccountCall {
+        fn run(self, core: &Core, http: &FakeHttp) -> Result<(), CoreError> {
+            match self {
+                AccountCall::Sync => core.sync_now(http, true).map(drop),
+                AccountCall::Account => core.account_info(http).map(drop),
+                AccountCall::Phones => core.phones_list(http).map(drop),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SuspendedAt {
+        FirstAnswer,
+        Refresh,
+        RetryAfterRefresh,
+    }
+
+    fn suspending(wire: &Wire, suspension: &'static str, at: SuspendedAt) -> FakeHttp {
+        let wire = wire.clone();
+        let fresh = random_id();
+        FakeHttp::answering(move |req| {
+            let refusal = wire.sealed(req, 403, &json!({ "detail": suspension }));
+            let refresh = path_of(req) == wire.kind.link_refresh_route();
+            let with_fresh =
+                req.header("Authorization") == Some(format!("Bearer {fresh}").as_str());
+            Ok(match at {
+                SuspendedAt::FirstAnswer => refusal,
+                SuspendedAt::Refresh if refresh => refusal,
+                SuspendedAt::RetryAfterRefresh if refresh => {
+                    wire.sealed(req, 200, &json!({ "access_token": fresh }))
+                }
+                SuspendedAt::RetryAfterRefresh if with_fresh => refusal,
+                _ => plain(401, r#"{"detail":"invalid_token"}"#),
+            })
+        })
+    }
+
+    fn local_id(core: &Core, label: &str) -> String {
+        with_vault(core, |v| {
+            v.list_credentials()
+                .iter()
+                .find(|c| c.label == label)
+                .map(|c| c.id.to_string())
+                .unwrap()
+        })
+    }
+
+    fn assert_denied_and_locked(account: &Linked, own: &str, context: &str) {
+        let core = &account.core;
+        assert!(
+            with_vault(core, |v| v.server_denied()
+                && v.org_collections().is_empty()
+                && v.get_credential(parse_id(own).unwrap()).is_some()),
+            "{context}"
+        );
+        assert!(!holds_shared_codes(core), "{context}");
+        let data = core.list_data().unwrap();
+        assert!(
+            data.credentials.is_empty() && data.collections.is_empty(),
+            "{context}"
+        );
+        assert!(core.codes_now().unwrap().is_empty(), "{context}");
+        assert!(core.policy_status().unwrap().codes_locked, "{context}");
+        assert_eq!(
+            code(core.code_for(own.to_string(), now_unix())),
+            crate::core::CODES_LOCKED_ERR,
+            "{context}"
+        );
+        assert_eq!(
+            code(
+                core.credential_reveal(own.to_string(), Reauth::Password(account.password.clone()))
+            ),
+            crate::core::CODES_LOCKED_ERR,
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn a_suspension_answered_to_any_account_call_denies_and_locks_every_code() {
+        for suspension in SUSPENSIONS {
+            for server_check in [false, true] {
+                let (account, server) = org_linked(true);
+                let own = local_id(&account.core, "Own");
+                for call in [AccountCall::Sync, AccountCall::Account, AccountCall::Phones] {
+                    for at in [
+                        SuspendedAt::FirstAnswer,
+                        SuspendedAt::Refresh,
+                        SuspendedAt::RetryAfterRefresh,
+                    ] {
+                        let context =
+                            format!("{suspension}, check {server_check}, {call:?}, {at:?}");
+                        synced(&account, server.granting_checked(&account, server_check));
+                        assert!(shared_visible(&account.core), "{context}");
+                        let http = suspending(&account.wire, suspension, at);
+
+                        assert_eq!(
+                            code(call.run(&account.core, &http)),
+                            suspension,
+                            "{context}"
+                        );
+
+                        assert_denied_and_locked(&account, &own, &context);
+                        assert!(!needs_reauth(&account.core), "{context}");
+                        assert!(account.core.link_status().unwrap().linked, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_suspension_in_the_middle_of_a_run_stops_it_and_denies() {
+        for suspension in SUSPENSIONS {
+            let (account, server) = org_linked(true);
+            synced(&account, server.granting(&account));
+            let own = local_id(&account.core, "Own");
+            add_local(&account.core, "Unsent");
+            let wire = account.wire.clone();
+            let answer = server.granting(&account);
+            let http = FakeHttp::answering(move |req| {
+                if path_of(req) == wire.kind.sync_route() {
+                    return Ok(wire.sealed(req, 200, &answer));
+                }
+                Ok(wire.sealed(req, 403, &json!({ "detail": suspension })))
+            });
+
+            assert_eq!(code(account.core.sync_now(&http, true)), suspension);
+
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                [
+                    "GET /api/v1/desktop/sync".to_string(),
+                    format!("POST {CREDENTIALS_ROUTE}"),
+                ]
+            );
+            assert_denied_and_locked(&account, &own, suspension);
+        }
+    }
+
+    #[test]
+    fn an_operation_that_started_before_a_suspension_is_skipped() {
+        for server_check in [false, true] {
+            let (account, server) = org_linked(true);
+            synced(&account, server.granting_checked(&account, server_check));
+            let own = local_id(&account.core, "Own");
+            let wire = account.wire.clone();
+            let core = Arc::clone(&account.core);
+            let answer = server.granting_checked(&account, server_check);
+            let http = FakeHttp::answering(move |req| {
+                let suspend = suspending(&wire, "organization_suspended", SuspendedAt::FirstAnswer);
+                assert_eq!(code(core.phones_list(&suspend)), "organization_suspended");
+                Ok(wire.sealed(req, 200, &answer))
+            });
+
+            let report = account.core.sync_now(&http, true).unwrap();
+
+            assert!(report.skipped);
+            assert_eq!(http.sent().len(), 1);
+            assert_denied_and_locked(&account, &own, &format!("check {server_check}"));
+        }
+    }
+
+    #[test]
+    fn only_a_sync_that_started_after_a_suspension_lifts_it() {
+        for server_check in [false, true] {
+            let (account, server) = org_linked(true);
+            synced(&account, server.granting_checked(&account, server_check));
+            let own = local_id(&account.core, "Own");
+            let suspend = suspending(&account.wire, "account_suspended", SuspendedAt::FirstAnswer);
+            assert_eq!(
+                code(account.core.account_info(&suspend)),
+                "account_suspended"
+            );
+
+            let me = me_with(&account, json!({ "id": account.user_id }));
+            account.core.account_info(&me).unwrap();
+            assert_denied_and_locked(&account, &own, &format!("check {server_check}"));
+
+            synced(&account, server.granting_checked(&account, server_check));
+
+            assert!(!with_vault(&account.core, |v| v.server_denied()));
+            assert!(shared_visible(&account.core));
+            assert!(account.core.code_for(own, now_unix()).is_ok());
+            relock(&account.core, &account.password);
+            assert!(shared_visible(&account.core));
+        }
+    }
+
+    #[test]
+    fn a_relink_poll_answering_a_suspension_denies_the_link_it_would_replace() {
+        for suspension in SUSPENSIONS {
+            let (account, server) = org_linked(true);
+            synced(&account, server.granting(&account));
+            let own = local_id(&account.core, "Own");
+            start_link(&account.core, &random_id());
+            let http = FakeHttp::answering(move |_| {
+                Ok(plain(403, &json!({ "detail": suspension }).to_string()))
+            });
+
+            assert_eq!(code(account.core.link_poll(&http)), suspension);
+
+            assert_denied_and_locked(&account, &own, suspension);
+            assert!(account.core.link_status().unwrap().linked);
+        }
+    }
+
+    #[test]
+    fn a_first_link_poll_answering_a_suspension_locks_nothing() {
+        for suspension in SUSPENSIONS {
+            let (_dir, core) = unlocked(ClientKind::Desktop);
+            let own = add_local(&core, "Own");
+            start_link(&core, &random_id());
+            let http = FakeHttp::answering(move |_| {
+                Ok(plain(403, &json!({ "detail": suspension }).to_string()))
+            });
+
+            assert_eq!(code(core.link_poll(&http)), suspension);
+
+            assert!(!with_vault(&core, |v| v.server_denied()));
+            assert!(core.pending_link().unwrap().is_some());
+            assert_eq!(labels(&core), ["Own"]);
+            assert!(core.code_for(own, now_unix()).is_ok());
+            assert!(!core.policy_status().unwrap().codes_locked);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CodesLock {
+        Denied,
+        CheckOverdue,
+    }
+
+    #[test]
+    fn reveal_export_and_code_for_refuse_own_and_shared_codes_while_the_codes_are_locked() {
+        for lock in [CodesLock::Denied, CodesLock::CheckOverdue] {
+            let (account, server) = org_linked(true);
+            let server_check = matches!(lock, CodesLock::CheckOverdue);
+            synced(&account, server.granting_checked(&account, server_check));
+            let own = local_id(&account.core, "Own");
+            let shared = server.shared_local_id(&account.core);
+            let reauth = || Reauth::Password(account.password.clone());
+            let export = || account.core.vault_export(reauth(), "json".into(), None);
+            assert_eq!(export().unwrap().count, 2);
+            for id in [&own, &shared] {
+                assert!(account.core.credential_reveal(id.clone(), reauth()).is_ok());
+                assert!(account.core.code_for(id.clone(), now_unix()).is_ok());
+            }
+
+            match lock {
+                CodesLock::Denied => {
+                    let suspend = suspending(
+                        &account.wire,
+                        "organization_suspended",
+                        SuspendedAt::FirstAnswer,
+                    );
+                    assert_eq!(
+                        code(account.core.phones_list(&suspend)),
+                        "organization_suspended"
+                    );
+                }
+                CodesLock::CheckOverdue => account
+                    .core
+                    .edit(|v| {
+                        v.set_last_server_check(now_unix() as i64 - 2 * 3600);
+                        Ok(((), true))
+                    })
+                    .unwrap(),
+            }
+
+            assert_eq!(code(export()), crate::core::CODES_LOCKED_ERR, "{lock:?}");
+            for id in [&own, &shared] {
+                assert_eq!(
+                    code(account.core.credential_reveal(id.clone(), reauth())),
+                    crate::core::CODES_LOCKED_ERR,
+                    "{lock:?}"
+                );
+                assert_eq!(
+                    code(account.core.code_for(id.clone(), now_unix())),
+                    crate::core::CODES_LOCKED_ERR,
+                    "{lock:?}"
+                );
+            }
+        }
+    }
+
+    fn opened_with(wire: &Wire, req: &HttpRequest) -> Option<Value> {
+        let nonce = req.header(NONCE_HEADER)?;
+        let aad = request_aad(
+            wire.kind,
+            &req.method,
+            &path_of(req),
+            &wire.install_id,
+            nonce,
+        );
+        let envelope: Value = serde_json::from_slice(req.body.as_ref()?).ok()?;
+        let (_media, plain) =
+            server_open_request(wire.kind, &wire.server_private, &envelope, &aad).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    struct RotatedKey {
+        http: FakeHttp,
+        bodies: Arc<Mutex<Vec<Value>>>,
+    }
+
+    fn rotating_the_server_key_on_refresh(
+        account: &Linked,
+        answer: impl Fn(&HttpRequest) -> Value + Send + Sync + 'static,
+    ) -> RotatedKey {
+        let rotated = generate_keypair();
+        let new_wire = Wire {
+            server_private: rotated.private_key,
+            ..account.wire.clone()
+        };
+        let old = account.token.clone();
+        let fresh = random_id();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::clone(&bodies);
+        let http = FakeHttp::answering(move |req| {
+            if path_of(req) == new_wire.kind.link_refresh_route() {
+                return Ok(new_wire.sealed(
+                    req,
+                    200,
+                    &json!({ "access_token": fresh, "transport_server_public_key": rotated.public_key }),
+                ));
+            }
+            if req.header("Authorization") == Some(format!("Bearer {old}").as_str()) {
+                return Ok(plain(401, r#"{"detail":"invalid_token"}"#));
+            }
+            if req.body.as_ref().is_some_and(|b| !b.is_empty()) {
+                match opened_with(&new_wire, req) {
+                    Some(body) => opened.lock().unwrap().push(body),
+                    None => {
+                        return Ok(plain(
+                            400,
+                            r#"{"detail":"desktop_transport_request_invalid"}"#,
+                        ))
+                    }
+                }
+            }
+            Ok(new_wire.sealed(req, 200, &answer(req)))
+        });
+        RotatedKey { http, bodies }
+    }
+
+    #[test]
+    fn a_run_seals_every_body_after_a_refresh_with_the_server_key_it_returned() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Local");
+        let created = random_id();
+        let answer_id = created.clone();
+        let rotated =
+            rotating_the_server_key_on_refresh(&account, move |req| match path_of(req).as_str() {
+                CREDENTIALS_ROUTE => json!({ "id": answer_id }),
+                ME_ROUTE => json!({}),
+                _ => pull_body(Vec::new()),
+            });
+
+        let report = account.core.sync_now(&rotated.http, false).unwrap();
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(report.pushed, 1);
+        assert_eq!(
+            rotated.http.sent().iter().map(line).collect::<Vec<_>>(),
+            [
+                "GET /api/v1/desktop/sync".to_string(),
+                "POST /api/auth/desktop/refresh".to_string(),
+                "GET /api/v1/desktop/sync".to_string(),
+                format!("POST {CREDENTIALS_ROUTE}"),
+                format!("GET {ME_ROUTE}"),
+            ]
+        );
+        assert_eq!(rotated.bodies.lock().unwrap()[0]["label"], "Local");
+        assert!(with_vault(&account.core, |v| v
+            .list_credentials()
+            .iter()
+            .any(|c| c.server_id.as_deref() == Some(created.as_str()))));
+    }
+
+    #[test]
+    fn an_account_call_retried_after_a_refresh_seals_with_the_server_key_it_returned() {
+        let account = linked(ClientKind::Desktop);
+        let rotated = rotating_the_server_key_on_refresh(&account, |_| json!({ "ok": true }));
+        let pin = format!("{:06}", rand::random::<u32>() % 1_000_000);
+
+        account
+            .core
+            .phone_update_pin(&rotated.http, random_id(), pin.clone(), random_id())
+            .unwrap();
+
+        assert_eq!(rotated.http.sent().len(), 3);
+        assert_eq!(rotated.bodies.lock().unwrap()[0]["pin"], pin);
     }
 }

@@ -96,11 +96,14 @@ pub fn org_access_is_revoked(org_access: Option<&str>) -> bool {
 pub const DENIED_ACCOUNT_SUSPENDED: &str = "account_suspended";
 pub const DENIED_ORG_SUSPENDED: &str = "organization_suspended";
 
-pub fn server_denies_account(status: Option<u16>, body: &str) -> bool {
+pub fn account_suspension(status: Option<u16>, body: &str) -> Option<&'static str> {
     if status != Some(403) {
-        return false;
+        return None;
     }
-    body.contains(DENIED_ACCOUNT_SUSPENDED) || body.contains(DENIED_ORG_SUSPENDED)
+    let answer: serde_json::Value = serde_json::from_str(body).ok()?;
+    [DENIED_ACCOUNT_SUSPENDED, DENIED_ORG_SUSPENDED]
+        .into_iter()
+        .find(|code| answer["detail"] == *code)
 }
 
 pub fn split_site_label(label: &str) -> Option<(String, String)> {
@@ -2514,27 +2517,32 @@ mod tests {
 
     #[test]
     fn only_a_suspension_403_is_the_server_refusing_the_account() {
-        assert!(server_denies_account(
-            Some(403),
-            r#"{"detail":"account_suspended"}"#
-        ));
-        assert!(server_denies_account(
-            Some(403),
-            r#"{"detail":"organization_suspended"}"#
-        ));
+        assert_eq!(
+            account_suspension(Some(403), r#"{"detail":"account_suspended"}"#),
+            Some("account_suspended")
+        );
+        assert_eq!(
+            account_suspension(Some(403), r#"{"detail":"organization_suspended"}"#),
+            Some("organization_suspended")
+        );
 
-        assert!(!server_denies_account(
-            Some(403),
-            r#"{"detail":"credential_limit_reached"}"#
-        ));
-        assert!(!server_denies_account(Some(403), ""));
-        assert!(!server_denies_account(
-            None,
-            r#"{"detail":"account_suspended"}"#
-        ));
+        for body in [
+            r#"{"detail":"credential_limit_reached"}"#,
+            r#"{"detail":"marketing_account_suspended"}"#,
+            r#"{"detail":["account_suspended"]}"#,
+            "account_suspended",
+            "",
+        ] {
+            assert_eq!(account_suspension(Some(403), body), None, "{body}");
+        }
+        assert_eq!(
+            account_suspension(None, r#"{"detail":"account_suspended"}"#),
+            None
+        );
         for status in [200u16, 401, 404, 426, 429, 500, 502, 503] {
-            assert!(
-                !server_denies_account(Some(status), r#"{"detail":"account_suspended"}"#),
+            assert_eq!(
+                account_suspension(Some(status), r#"{"detail":"account_suspended"}"#),
+                None,
                 "status {status} must never read as a refusal, whatever the body says"
             );
         }

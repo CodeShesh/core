@@ -1102,12 +1102,13 @@ impl Vault {
     }
 
     pub fn codes_locked(&self, now: i64) -> bool {
-        crate::policy::codes_locked_offline(
-            self.client_policy(),
-            self.last_server_check(),
-            self.server_denied(),
-            now,
-        )
+        self.server_denied()
+            || crate::policy::codes_locked_offline(
+                self.client_policy(),
+                self.last_server_check(),
+                self.server_denied(),
+                now,
+            )
     }
 
     pub fn org_access_granted(&self) -> bool {

@@ -27,7 +27,7 @@ const DEFAULT_DIGITS: u32 = crate::portable::DEFAULT_DIGITS;
 const DEFAULT_PERIOD: u64 = crate::portable::DEFAULT_PERIOD;
 const MAX_PERIOD: u64 = 120;
 
-pub(crate) const SERVER_CHECK_ERR: &str = "server_check_required_by_org";
+const CODES_LOCKED_ERR: &str = "codes_locked";
 
 const CONFIG_FETCH_ERR: &str = "config_fetch_failed";
 
@@ -149,6 +149,13 @@ pub(crate) fn credential_quota_left(vault: &Vault) -> Option<usize> {
         vault.list_credentials().len(),
         vault.plan_max_credentials(),
     )
+}
+
+fn refuse_locked_codes(vault: &Vault, now: u64) -> Result<(), CoreError> {
+    if vault.codes_locked(now as i64) {
+        return Err(CODES_LOCKED_ERR.into());
+    }
+    Ok(())
 }
 
 fn usable_credentials(vault: &Vault, now: u64) -> Vec<&Credential> {
@@ -401,9 +408,7 @@ impl Core {
         let state = self.lock_state()?;
         let vault = state.vault.as_ref().ok_or("locked")?;
         let now = now_unix();
-        if vault.codes_locked(now as i64) {
-            return Err(SERVER_CHECK_ERR.into());
-        }
+        refuse_locked_codes(vault, now)?;
         let c = usable_credential(vault, &id, now)?;
         totp::generate(
             &c.secret_base32,
@@ -587,9 +592,7 @@ impl Core {
         self.check_reauth(&reauth)?;
 
         let now = now_unix();
-        if vault.codes_locked(now as i64) {
-            return Err(SERVER_CHECK_ERR.into());
-        }
+        refuse_locked_codes(vault, now)?;
 
         Ok(usable_credential(vault, &id, now)?.secret_base32.clone())
     }
@@ -657,7 +660,9 @@ impl Core {
 
         self.check_reauth(&reauth)?;
 
-        let creds = usable_credentials(vault, now_unix());
+        let now = now_unix();
+        refuse_locked_codes(vault, now)?;
+        let creds = usable_credentials(vault, now);
         let content = match format.as_str() {
             "aegis-encrypted" => {
                 let password = export_password.unwrap_or_default();
