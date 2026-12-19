@@ -941,9 +941,9 @@ impl Vault {
         let mut edited = PendingEdits::default();
         edited.record_changes(&before, cred);
         cred.rejected.forget(&edited);
-        let mut pending = cred.pending.clone();
-        pending.record_changes(&before, cred);
-        cred.pending = pending;
+        cred.pending.identity |= edited.identity;
+        cred.pending.folders |= edited.folders;
+        cred.pending.totp |= edited.totp;
         cred.updated_at = now;
         self.touch(now);
         Ok(())
@@ -1076,6 +1076,7 @@ impl Vault {
         for cred in self.data.credentials.iter_mut() {
             if cred.folder_ids.contains(&id) {
                 cred.folder_ids.retain(|fid| *fid != id);
+                cred.rejected.folders = None;
                 cred.updated_at = now;
             }
         }
@@ -1830,6 +1831,27 @@ mod tests {
             Vault::unlock(&bak, &new_password).expect("the backup opens with the new password");
         assert_eq!(backup.list_credentials().len(), 1);
         assert_eq!(backup.list_credentials()[0].label, "Bank");
+    }
+
+    #[test]
+    fn removing_a_folder_lets_a_refused_folder_change_be_sent_again() {
+        let password = Uuid::new_v4().to_string();
+        let (_dir, path) = tmp_vault_path();
+        let mut v = Vault::create(&path, &password).unwrap();
+        let home = v.add_folder("Home");
+        let work = v.add_folder("Work");
+        let cid = v.add_credential(sample_credential("Mail", "JBSWY3DPEHPK3PXP"));
+        v.update_credential(cid, |c| c.folder_ids = vec![home, work])
+            .unwrap();
+        let cred = v.data.credentials.iter_mut().find(|c| c.id == cid).unwrap();
+        cred.rejected.folders = Some("invalid_value".into());
+
+        v.remove_folder(work).unwrap();
+
+        let cred = v.get_credential(cid).unwrap();
+        assert_eq!(cred.folder_ids, vec![home]);
+        assert!(cred.pending.folders);
+        assert!(cred.rejected.folders.is_none());
     }
 
     #[test]
