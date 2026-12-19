@@ -2158,8 +2158,8 @@ mod tests {
 
         let png = crate::qr::tests::qr_png_bytes(&uri);
         let from_image = core.import_parse_bytes(png, "shot.png".into()).unwrap();
-        assert_eq!(from_image, from_text);
-        assert_eq!(core.import_parse_text(uri).unwrap(), from_text);
+        assert!(from_image == from_text);
+        assert!(core.import_parse_text(uri).unwrap() == from_text);
 
         let result = core.vault_import(from_image.items, true).unwrap();
         assert_eq!(result.imported, 1);

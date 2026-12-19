@@ -299,17 +299,6 @@ fn names_another_otp_type(value: Option<&str>) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case("hotp") || t.eq_ignore_ascii_case("steam"))
 }
 
-fn link_type(uri: &str) -> Option<&str> {
-    let (scheme, rest) = uri.split_once("://")?;
-    if scheme.eq_ignore_ascii_case("steam") {
-        return Some(scheme);
-    }
-    if !scheme.eq_ignore_ascii_case("otpauth") {
-        return None;
-    }
-    rest.split(['/', '?']).next()
-}
-
 fn link_entry(uri: &str) -> Option<Entry> {
     match parse_otpauth_uri(uri) {
         Ok(item) => Some(Entry::Totp(item)),
@@ -324,6 +313,7 @@ fn is_otp_link(text: &str) -> bool {
 }
 
 pub fn parse_import(text: &str) -> ParsedImport {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Some(parsed) = parse_json(text) {
@@ -415,6 +405,15 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<ImportItem, LinkError> {
 }
 
 pub fn read_otpauth_uri(uri: &str) -> Result<OtpauthLink, LinkError> {
+    let uri = uri.trim();
+    let (scheme, rest) = uri.split_once("://").ok_or(LinkError::Unreadable)?;
+    if scheme.eq_ignore_ascii_case("steam") {
+        return Err(LinkError::OtherType);
+    }
+    if !scheme.eq_ignore_ascii_case("otpauth") {
+        return Err(LinkError::Unreadable);
+    }
+    let otp_type = rest.split(['/', '?']).next();
     let (path, pairs) = split_uri(uri);
     let mut secret = String::new();
     let mut issuer = String::new();
@@ -434,7 +433,7 @@ pub fn read_otpauth_uri(uri: &str) -> Result<OtpauthLink, LinkError> {
             .map(|(_, v)| pct_decode(v))
     };
     let steam_encoded = param("encoder").is_some_and(|e| e.trim().eq_ignore_ascii_case("steam"));
-    if steam_encoded || !is_totp_type(link_type(uri)) {
+    if steam_encoded || !is_totp_type(otp_type) {
         return Err(LinkError::OtherType);
     }
     let secret = normalize_secret(&secret);
@@ -680,10 +679,8 @@ fn decode_otp_parameters(data: &[u8]) -> Option<Entry> {
     )))
 }
 
-fn json_otp_type<'a>(v: Option<&'a serde_json::Value>, keys: &[&str]) -> Option<&'a str> {
-    let v = v?;
-    keys.iter()
-        .find_map(|key| v.get(key).and_then(|t| t.as_str()))
+fn json_otp_type<'a>(v: Option<&'a serde_json::Value>, key: &str) -> Option<&'a str> {
+    v?.get(key).and_then(|t| t.as_str())
 }
 
 pub fn parse_json(text: &str) -> Option<ParsedImport> {
@@ -699,7 +696,7 @@ pub fn parse_json(text: &str) -> Option<ParsedImport> {
             entries
                 .iter()
                 .filter_map(|e| {
-                    if !is_totp_type(json_otp_type(Some(e), &["type"])) {
+                    if !is_totp_type(json_otp_type(Some(e), "type")) {
                         return Some(Entry::OtherType);
                     }
                     let secret = e
@@ -726,7 +723,7 @@ pub fn parse_json(text: &str) -> Option<ParsedImport> {
             services
                 .iter()
                 .filter_map(|s| {
-                    if !is_totp_type(json_otp_type(s.get("otp"), &["tokenType"])) {
+                    if !is_totp_type(json_otp_type(s.get("otp"), "tokenType")) {
                         return Some(Entry::OtherType);
                     }
                     let secret = s
@@ -797,7 +794,10 @@ pub fn parse_json(text: &str) -> Option<ParsedImport> {
 fn extract_generic_array(arr: &[serde_json::Value]) -> ParsedImport {
     let mut parsed = ParsedImport::default();
     for item in arr {
-        if names_another_otp_type(json_otp_type(Some(item), &["type", "kind"])) {
+        if ["type", "kind"]
+            .iter()
+            .any(|key| names_another_otp_type(json_otp_type(Some(item), key)))
+        {
             parsed.extend([Entry::OtherType]);
             continue;
         }
@@ -913,13 +913,18 @@ pub fn parse_csv(text: &str) -> Option<ParsedImport> {
     let algorithm_idx = find_any(&["algorithm", "algo"]);
     let digits_idx = find("digits");
     let period_idx = find_any(&["period", "timer", "timestep"]);
-    let type_idx = find_any(&["type", "kind"]);
+    let type_columns: Vec<usize> = (0..headers.len())
+        .filter(|&i| matches!(headers[i].as_str(), "type" | "kind"))
+        .collect();
 
     let mut parsed = ParsedImport::default();
     for line in &lines[1..] {
         let cols = parse_csv_line(line);
         let get = |idx: Option<usize>| idx.and_then(|i| cols.get(i)).cloned().unwrap_or_default();
-        if names_another_otp_type(Some(&get(type_idx))) {
+        if type_columns
+            .iter()
+            .any(|&i| names_another_otp_type(Some(&get(Some(i)))))
+        {
             parsed.extend([Entry::OtherType]);
             continue;
         }
@@ -1636,45 +1641,57 @@ mod tests {
 
     #[test]
     fn one_name_is_never_stored_twice() {
-        let cases: Vec<(&str, &str, Option<&str>)> = vec![
-            ("otpauth://totp/Acme?secret=JBSWY3DPEHPK3PXP", "Acme", None),
+        let secret = random_secret();
+        let cases: Vec<(&str, String, &str, Option<&str>)> = vec![
             (
-                "otpauth://totp/Amazon?secret=JBSWY3DPEHPK3PXP&issuer=Amazon",
+                "bare name",
+                format!("otpauth://totp/Acme?secret={secret}"),
+                "Acme",
+                None,
+            ),
+            (
+                "issuer equal to the name",
+                format!("otpauth://totp/Amazon?secret={secret}&issuer=Amazon"),
                 "Amazon",
                 None,
             ),
             (
-                "otpauth://totp/Amazon:Amazon?secret=JBSWY3DPEHPK3PXP&issuer=Amazon",
+                "issuer prefix equal to the account",
+                format!("otpauth://totp/Amazon:Amazon?secret={secret}&issuer=Amazon"),
                 "Amazon",
                 None,
             ),
             (
-                "otpauth://totp/Dropbox:me%40example.com?secret=JBSWY3DPEHPK3PXP",
+                "issuer prefix with email",
+                format!("otpauth://totp/Dropbox:me%40example.com?secret={secret}"),
                 "Dropbox",
                 Some("me@example.com"),
             ),
             (
-                "otpauth://totp/user%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Google",
+                "email name with issuer",
+                format!("otpauth://totp/user%40example.com?secret={secret}&issuer=Google"),
                 "Google",
                 Some("user@example.com"),
             ),
             (
-                "otpauth://totp/octocat%40example.com?secret=JBSWY3DPEHPK3PXP",
+                "email name without issuer",
+                format!("otpauth://totp/octocat%40example.com?secret={secret}"),
                 "octocat",
                 Some("octocat@example.com"),
             ),
             (
-                "otpauth://totp/me%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Shesh",
+                "email name with the shesh marker",
+                format!("otpauth://totp/me%40example.com?secret={secret}&issuer=Shesh"),
                 "me@example.com",
                 None,
             ),
         ];
-        for (uri, label, account) in cases {
-            let item = parse_otpauth_uri(uri).unwrap_or_else(|_| panic!("{uri} did not parse"));
+        for (case, uri, label, account) in cases {
+            let item = parse_otpauth_uri(&uri).unwrap_or_else(|_| panic!("{case} did not parse"));
             assert_eq!(
                 (item.label.as_str(), item.account.as_deref()),
                 (label, account),
-                "{uri}"
+                "{case}"
             );
         }
 
@@ -1709,28 +1726,47 @@ mod tests {
         assert_eq!(items[0].label, "Acme \"Best\", Ltd");
         assert_eq!(items[0].account.as_deref(), Some("ops@acme.example"));
 
-        let spaced = "JBSW Y3DP EHPK 3PXP";
-        assert_eq!(
-            parse_otpauth_uri("otpauth://totp/GitHub?secret=JBSW%20Y3DP%20EHPK%203PXP")
-                .unwrap()
-                .secret_base32,
-            "JBSWY3DPEHPK3PXP"
-        );
-        assert_eq!(
-            csv_items(&format!("label,secret_base32\nGitHub,\"{spaced}\"\n"))[0].secret_base32,
-            "JBSWY3DPEHPK3PXP"
-        );
-        assert_eq!(
-            json_items(&format!(
-                "[{{ \"label\": \"GitHub\", \"secret_base32\": \"{spaced}\" }}]"
-            ))[0]
-                .secret_base32,
-            "JBSWY3DPEHPK3PXP"
-        );
-        assert_eq!(
-            csv_items(&format!("name,login_totp\nGitHub,\"{spaced}\"\n"))[0].secret_base32,
-            "JBSWY3DPEHPK3PXP"
-        );
+        let secret = random_secret();
+        let spaced = secret
+            .as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let first_secret =
+            |items: Vec<ImportItem>| items.into_iter().next().map(|i| i.secret_base32);
+        let cases = [
+            (
+                "link",
+                parse_otpauth_uri(&format!(
+                    "otpauth://totp/GitHub?secret={}",
+                    spaced.replace(' ', "%20")
+                ))
+                .ok()
+                .map(|i| i.secret_base32),
+            ),
+            (
+                "csv",
+                first_secret(csv_items(&format!(
+                    "label,secret_base32\nGitHub,\"{spaced}\"\n"
+                ))),
+            ),
+            (
+                "json",
+                first_secret(json_items(&format!(
+                    "[{{ \"label\": \"GitHub\", \"secret_base32\": \"{spaced}\" }}]"
+                ))),
+            ),
+            (
+                "bitwarden",
+                first_secret(csv_items(&format!(
+                    "name,login_totp\nGitHub,\"{spaced}\"\n"
+                ))),
+            ),
+        ];
+        for (case, read) in cases {
+            assert!(read.as_deref() == Some(secret.as_str()), "{case}");
+        }
     }
 
     type Params<'a> = (Option<&'a str>, Option<u32>, Option<u64>);
@@ -2483,5 +2519,78 @@ mod tests {
             Some(LinkError::Unreadable)
         );
         assert!(parse_otpauth_uri(&link_of("totp", "Acme", &secret)).is_ok());
+    }
+
+    fn kept_labels(parsed: &ParsedImport) -> Vec<&str> {
+        parsed.items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_csv_header() {
+        let csv = format!(
+            "\u{feff}type,name,secret\nHOTP,Counter,{}\nTOTP,Kept,{}\n",
+            random_secret(),
+            random_secret()
+        );
+        let parsed = parse_import(&csv);
+        assert_eq!(kept_labels(&parsed), ["Kept"]);
+        assert_eq!(parsed.skipped, 1);
+    }
+
+    #[test]
+    fn either_type_field_naming_another_otp_type_skips_the_entry() {
+        let json = serde_json::json!([
+            { "type": "login", "kind": "HOTP", "issuer": "Counter", "secret": random_secret() },
+            { "type": "steam", "kind": "login", "issuer": "Steam", "secret": random_secret() },
+            { "type": "login", "kind": "TOTP", "issuer": "Kept", "secret": random_secret() },
+        ])
+        .to_string();
+        let parsed = parse_import(&json);
+        assert_eq!(kept_labels(&parsed), ["Kept"], "json");
+        assert_eq!(parsed.skipped, 2, "json");
+
+        for (order, header, counter_row, kept_row) in [
+            ("type first", "type,kind", "login,HOTP", "login,TOTP"),
+            ("kind first", "kind,type", "HOTP,login", "TOTP,login"),
+        ] {
+            let csv = format!(
+                "{header},name,secret\n{counter_row},Counter,{}\n{kept_row},Kept,{}\n",
+                random_secret(),
+                random_secret()
+            );
+            let parsed = parse_import(&csv);
+            assert_eq!(kept_labels(&parsed), ["Kept"], "{order}");
+            assert_eq!(parsed.skipped, 1, "{order}");
+        }
+    }
+
+    #[test]
+    fn the_link_decoder_trims_and_reads_only_otp_schemes() {
+        let secret = random_secret();
+        let cases = [
+            (
+                "hotp after a space",
+                format!(" otpauth://hotp/Acme?secret={secret}&counter=0"),
+                Some(LinkError::OtherType),
+            ),
+            (
+                "steam after a space",
+                format!(" steam://{secret}"),
+                Some(LinkError::OtherType),
+            ),
+            (
+                "web address",
+                format!("https://example.com/totp/Acme?secret={secret}"),
+                Some(LinkError::Unreadable),
+            ),
+            (
+                "totp inside spaces",
+                format!("  otpauth://totp/Acme?secret={secret}  "),
+                None,
+            ),
+        ];
+        for (case, link, refusal) in cases {
+            assert_eq!(read_otpauth_uri(&link).err(), refusal, "{case}");
+        }
     }
 }
