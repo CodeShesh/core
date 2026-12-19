@@ -242,12 +242,17 @@ fn analytics_events_are_tracked_and_sent_through_the_apps_http_client() {
 
     let sent = http.sent();
     assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].header("User-Agent"), None);
     assert_eq!(sent[1].url, "https://stats.example.test/api/send");
-    assert_eq!(sent[1].header("User-Agent"), Some("CodeSheshAndroid/3.4.5"));
+    assert_eq!(
+        sent[1].header("User-Agent"),
+        Some("Mozilla/5.0 (Linux; Android 1) CodeSheshAndroid/3.4.5")
+    );
     let body = String::from_utf8(sent[1].body.clone().unwrap()).unwrap();
     assert!(body.contains(&format!(r#""website":"{website}""#)));
     assert!(body.contains(r#""name":"codes_imported""#));
     assert!(body.contains(r#""count":2"#));
+    assert!(body.contains(r#""device":"mobile""#));
     assert!(!body.contains("label"));
     assert!(body.contains(&core.install_state().unwrap().install_id));
 

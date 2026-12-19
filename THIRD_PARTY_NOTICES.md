@@ -51,3 +51,7 @@ The Android library (`shesh-ffi`) is built with these UniFFI crates, version 0.3
 - `uniffi_pipeline`
 
 They are used unmodified. Their source code is available at https://github.com/mozilla/uniffi-rs (tag `v0.33.0`) and on crates.io, and the licence text is at https://mozilla.org/MPL/2.0/. The crates `uniffi_bindgen`, `uniffi_parse_rs` and `uniffi_udl`, under the same licence, only generate the Kotlin bindings and are not part of the library.
+
+## isbot (Unlicense)
+
+`tests-js/vendor/isbot-5.1.42-patterns.json` is the bot pattern list of isbot version 5.1.42, unmodified. It is released into the public domain under the Unlicense (https://unlicense.org/). Its source is https://github.com/omrilotan/isbot/blob/v5.1.42/src/patterns.json. Only `tests-js/run.js` reads it, to check that the user agents the apps send to Umami are not taken for bots; it is not part of the library or the apps.
