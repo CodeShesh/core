@@ -55,6 +55,7 @@ struct State {
     link_epoch: u64,
     denials: u64,
     pending_restrictions: Vec<account::PendingRestriction>,
+    own_device_row: Option<account::OwnDeviceRow>,
 }
 
 fn commit(state: &mut State, next: Vault) -> Result<(), CoreError> {

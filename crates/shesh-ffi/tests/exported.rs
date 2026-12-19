@@ -191,6 +191,16 @@ fn account_calls_without_a_link_send_nothing() {
         core.disconnect(http.clone(), accepted).unwrap_err().code(),
         "not_linked"
     );
+    assert_eq!(
+        core.devices_list(http.clone()).unwrap_err().code(),
+        "not_linked"
+    );
+    assert_eq!(
+        core.device_revoke(http.clone(), core.install_state().unwrap().install_id)
+            .unwrap_err()
+            .code(),
+        "not_linked"
+    );
     assert!(http.sent().is_empty());
 }
 

@@ -2,16 +2,19 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::json;
+use uuid::Uuid;
 
 use super::{commit, commit_then, now_unix, parse_id, Core, State};
 use crate::api::{
     api_exchange, classify_plain, join, normalize_server, send_api_once, ApiClient, ApiErr,
     HttpErr, TransportCtx, DEFAULT_SERVER_URL, LIMIT_ERR, TRANSPORT_ERR,
 };
+use crate::client::ClientKind;
 use crate::dto::{
-    AccountUnlinkedDto, DisconnectCodeDto, DisconnectOutcome, DisconnectPreviewDto, LinkPollDto,
-    LinkStartDto, LinkStatusDto, PendingLinkDto, SyncReport,
+    AccountUnlinkedDto, DeviceDto, DisconnectCodeDto, DisconnectOutcome, DisconnectPreviewDto,
+    LinkPollDto, LinkStartDto, LinkStatusDto, PendingLinkDto, SyncReport,
 };
 use crate::error::{map_vault_err, CoreError};
 use crate::http::{Http, HttpError, HttpHeader, HttpRequest, HttpResponse};
@@ -38,6 +41,10 @@ const LINK_ACCOUNT_UNKNOWN_ERR: &str = "link_account_unknown";
 const NETWORK_ERR: &str = "network_error";
 
 const SYNC_IN_PROGRESS_ERR: &str = "sync_in_progress";
+
+const DEVICE_NOT_FOUND_ERR: &str = "device_not_found";
+
+const DEVICE_IS_THIS_DEVICE_ERR: &str = "device_is_this_device";
 
 const PENDING_LINK_WINDOW_SECONDS: i64 = 900;
 
@@ -470,6 +477,37 @@ fn revoke_this_device(
         Err(HttpErr::Transport) => DeviceRevoke::ServerUnreachable,
         Err(HttpErr::Cancelled) => DeviceRevoke::Cancelled,
         _ => DeviceRevoke::NotRemoved,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OwnDeviceRow {
+    link_epoch: u64,
+    id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct DeviceRow {
+    id: String,
+    install_id: String,
+    hostname: Option<String>,
+    device_model: Option<String>,
+    app_version: Option<String>,
+    last_seen: Option<String>,
+}
+
+impl DeviceRow {
+    fn into_dto(self, kind: ClientKind, this_install_id: &str) -> DeviceDto {
+        DeviceDto {
+            is_this_device: self.install_id == this_install_id,
+            id: self.id,
+            name: match kind {
+                ClientKind::Desktop => self.hostname,
+                ClientKind::Android => self.device_model,
+            },
+            app_version: self.app_version,
+            last_seen_at: self.last_seen,
+        }
     }
 }
 
@@ -2165,6 +2203,64 @@ impl Core {
         let body = json!({ "totp_credential_ids": csv });
         self.authed_api(http, "PATCH", &path, Some(&body), |_, _| {})
             .map(|v| v.to_string())
+    }
+
+    pub fn devices_list(&self, http: &dyn Http) -> Result<Vec<DeviceDto>, CoreError> {
+        let kind = self.host.client;
+        let mut listed = None;
+        self.authed_api(http, "GET", kind.devices_route(), None, |state, answer| {
+            listed = self.remember_devices(state, answer);
+        })?;
+        listed.ok_or_else(|| "request_failed".into())
+    }
+
+    fn remember_devices(
+        &self,
+        state: &mut State,
+        answer: &serde_json::Value,
+    ) -> Option<Vec<DeviceDto>> {
+        let rows = Vec::<DeviceRow>::deserialize(answer).ok()?;
+        let this_install_id = self.resolve_install(state).ok()?.install_id;
+        let devices: Vec<DeviceDto> = rows
+            .into_iter()
+            .map(|row| row.into_dto(self.host.client, &this_install_id))
+            .collect();
+        state.own_device_row = Some(OwnDeviceRow {
+            link_epoch: state.link_epoch,
+            id: devices
+                .iter()
+                .find(|d| d.is_this_device)
+                .and_then(|d| Uuid::parse_str(&d.id).ok()),
+        });
+        Some(devices)
+    }
+
+    fn listed_own_row(&self) -> Result<Option<Option<Uuid>>, CoreError> {
+        let state = self.lock_state()?;
+        Ok(state
+            .own_device_row
+            .filter(|row| row.link_epoch == state.link_epoch)
+            .map(|row| row.id))
+    }
+
+    pub fn device_revoke(&self, http: &dyn Http, id: String) -> Result<(), CoreError> {
+        let id = parse_id(&id)?;
+        let own = match self.listed_own_row()? {
+            Some(own) => own,
+            None => {
+                self.devices_list(http)?;
+                self.listed_own_row()?.flatten()
+            }
+        };
+        if own == Some(id) {
+            return Err(DEVICE_IS_THIS_DEVICE_ERR.into());
+        }
+        let kind = self.host.client;
+        let path = kind.device_route(&id.to_string());
+        match self.authed_api(http, "DELETE", &path, None, |_, _| {}) {
+            Err(e) if e.code() == kind.device_not_found_code() => Err(DEVICE_NOT_FOUND_ERR.into()),
+            answer => answer.map(drop),
+        }
     }
 }
 
@@ -4190,6 +4286,261 @@ mod tests {
         for req in http.sent() {
             let wire_body = String::from_utf8(req.body.unwrap()).unwrap();
             assert!(!wire_body.contains(&password));
+        }
+    }
+
+    fn listed_without_this_device(core: &Core) {
+        let mut state = core.lock_state().unwrap();
+        state.own_device_row = Some(OwnDeviceRow {
+            link_epoch: state.link_epoch,
+            id: None,
+        });
+    }
+
+    struct DeviceRows {
+        own: String,
+        other: String,
+        bare: String,
+        answer: Value,
+    }
+
+    fn device_rows(wire: &Wire) -> DeviceRows {
+        let name_field = match wire.kind {
+            ClientKind::Desktop => "hostname",
+            ClientKind::Android => "device_model",
+        };
+        let (own, other, bare) = (random_id(), random_id(), random_id());
+        let mut second = json!({
+            "id": other,
+            "install_id": random_id(),
+            "os_version": "Test OS 2",
+            "app_version": "2.0.0",
+            "last_ip": "192.0.2.10",
+            "last_country": "ZZ",
+            "last_isp": "Example ISP",
+            "linked_at": "2026-12-01T10:00:00Z",
+            "last_seen": "2026-12-18T09:30:00Z",
+        });
+        second[name_field] = json!("Second device");
+        let mut this = json!({
+            "id": own,
+            "install_id": wire.install_id,
+            "app_version": "1.0.0",
+            "last_seen": "2026-12-17T08:00:00Z",
+        });
+        this[name_field] = json!("This device");
+        let answer = json!([
+            second,
+            this,
+            { "id": bare, "install_id": random_id(), "last_seen": null },
+        ]);
+        DeviceRows {
+            own,
+            other,
+            bare,
+            answer,
+        }
+    }
+
+    fn devices_server(wire: &Wire, rows: &Value, deleted: (u16, Value)) -> FakeHttp {
+        let wire = wire.clone();
+        let rows = rows.clone();
+        FakeHttp::answering(move |req| {
+            Ok(match req.method.as_str() {
+                "GET" => wire.sealed(req, 200, &rows),
+                _ => wire.sealed(req, deleted.0, &deleted.1),
+            })
+        })
+    }
+
+    fn revoke_answer() -> (u16, Value) {
+        (200, json!({ "message": "Device revoked", "remaining": 2 }))
+    }
+
+    #[test]
+    fn the_devices_list_reads_each_kinds_rows_in_the_servers_order() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            let rows = device_rows(&account.wire);
+            let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+
+            let devices = account.core.devices_list(&http).unwrap();
+
+            assert_eq!(
+                devices,
+                vec![
+                    DeviceDto {
+                        id: rows.other,
+                        name: Some("Second device".into()),
+                        app_version: Some("2.0.0".into()),
+                        last_seen_at: Some("2026-12-18T09:30:00Z".into()),
+                        is_this_device: false,
+                    },
+                    DeviceDto {
+                        id: rows.own,
+                        name: Some("This device".into()),
+                        app_version: Some("1.0.0".into()),
+                        last_seen_at: Some("2026-12-17T08:00:00Z".into()),
+                        is_this_device: true,
+                    },
+                    DeviceDto {
+                        id: rows.bare,
+                        name: None,
+                        app_version: None,
+                        last_seen_at: None,
+                        is_this_device: false,
+                    },
+                ],
+                "{kind:?}"
+            );
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                [format!("GET {}", kind.devices_route())],
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_devices_answer_that_is_not_a_list_of_rows_fails() {
+        let account = linked(ClientKind::Android);
+        let http = devices_server(
+            &account.wire,
+            &json!([{ "install_id": random_id() }]),
+            revoke_answer(),
+        );
+
+        assert_eq!(code(account.core.devices_list(&http)), "request_failed");
+    }
+
+    #[test]
+    fn a_revoke_deletes_the_row_on_each_kinds_route() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            let rows = device_rows(&account.wire);
+            let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+            account.core.devices_list(&http).unwrap();
+
+            account
+                .core
+                .device_revoke(&http, rows.other.clone())
+                .unwrap();
+
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                [
+                    format!("GET {}", kind.devices_route()),
+                    format!("DELETE {}", kind.device_route(&rows.other)),
+                ],
+                "{kind:?}"
+            );
+            assert_eq!(
+                kind.device_route(&rows.other),
+                format!("{}/{}", kind.devices_route(), rows.other)
+            );
+        }
+    }
+
+    #[test]
+    fn a_revoke_of_this_device_is_refused_without_a_request() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            let rows = device_rows(&account.wire);
+            let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+            account.core.devices_list(&http).unwrap();
+
+            for id in [rows.own.clone(), rows.own.to_uppercase()] {
+                assert_eq!(
+                    code(account.core.device_revoke(&http, id)),
+                    "device_is_this_device",
+                    "{kind:?}"
+                );
+            }
+            assert_eq!(
+                code(account.core.device_revoke(&http, "row-1".into())),
+                "not_found"
+            );
+            assert_eq!(http.sent().len(), 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_revoke_before_any_list_reads_the_list_and_never_deletes_this_device() {
+        let account = linked(ClientKind::Android);
+        let rows = device_rows(&account.wire);
+        let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+
+        assert_eq!(
+            code(account.core.device_revoke(&http, rows.own.clone())),
+            "device_is_this_device"
+        );
+
+        assert_eq!(
+            http.sent().iter().map(line).collect::<Vec<_>>(),
+            [format!("GET {}", ClientKind::Android.devices_route())]
+        );
+    }
+
+    #[test]
+    fn a_list_from_before_a_new_link_does_not_name_this_device() {
+        let account = linked(ClientKind::Desktop);
+        let rows = device_rows(&account.wire);
+        let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+        account.core.devices_list(&http).unwrap();
+        account.core.lock_state().unwrap().bump_link_epoch();
+
+        assert_eq!(
+            code(account.core.device_revoke(&http, rows.own.clone())),
+            "device_is_this_device"
+        );
+
+        assert_eq!(
+            http.sent().iter().map(line).collect::<Vec<_>>(),
+            [
+                format!("GET {}", ClientKind::Desktop.devices_route()),
+                format!("GET {}", ClientKind::Desktop.devices_route()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_revoke_of_a_row_the_server_does_not_know_is_device_not_found() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            let rows = device_rows(&account.wire);
+            let missing = (404, json!({ "detail": kind.device_not_found_code() }));
+            let http = devices_server(&account.wire, &rows.answer, missing);
+
+            assert_eq!(
+                code(account.core.device_revoke(&http, random_id())),
+                "device_not_found",
+                "{kind:?}"
+            );
+            assert_eq!(http.sent().len(), 2, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn device_calls_answered_unlinked_wipe_the_account_like_any_account_call() {
+        for call in [AccountCall::Devices, AccountCall::DeviceRevoke] {
+            for kind in [ClientKind::Desktop, ClientKind::Android] {
+                let account = linked(kind);
+                let wire = account.wire.clone();
+                let http = FakeHttp::answering(move |req| {
+                    Ok(wire.sealed(req, 401, &json!({ "detail": kind.unlinked_code() })))
+                });
+
+                assert_eq!(
+                    code(call.run(&account.core, &http)),
+                    kind.unlinked_code(),
+                    "{call:?} {kind:?}"
+                );
+
+                assert!(account.core.take_account_unlinked().unwrap().is_some());
+                assert!(!account.core.link_status().unwrap().linked);
+                assert_eq!(code(call.run(&account.core, &http)), "not_linked");
+                assert_eq!(http.sent().len(), 1, "{call:?} {kind:?}");
+            }
         }
     }
 
@@ -6429,14 +6780,29 @@ mod tests {
         Sync,
         Account,
         Phones,
+        Devices,
+        DeviceRevoke,
     }
 
     impl AccountCall {
+        const ALL: [AccountCall; 5] = [
+            AccountCall::Sync,
+            AccountCall::Account,
+            AccountCall::Phones,
+            AccountCall::Devices,
+            AccountCall::DeviceRevoke,
+        ];
+
         fn run(self, core: &Core, http: &FakeHttp) -> Result<(), CoreError> {
             match self {
                 AccountCall::Sync => core.sync_now(http, true).map(drop),
                 AccountCall::Account => core.account_info(http).map(drop),
                 AccountCall::Phones => core.phones_list(http).map(drop),
+                AccountCall::Devices => core.devices_list(http).map(drop),
+                AccountCall::DeviceRevoke => {
+                    listed_without_this_device(core);
+                    core.device_revoke(http, random_id())
+                }
             }
         }
     }
@@ -6514,7 +6880,7 @@ mod tests {
             for server_check in [false, true] {
                 let (account, server) = org_linked(true);
                 let own = local_id(&account.core, "Own");
-                for call in [AccountCall::Sync, AccountCall::Account, AccountCall::Phones] {
+                for call in AccountCall::ALL {
                     for at in [
                         SuspendedAt::FirstAnswer,
                         SuspendedAt::Refresh,

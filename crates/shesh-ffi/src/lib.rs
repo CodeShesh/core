@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use shesh_core::dto::{
     AccountUnlinkedDto, AutolockDto, CodeDto, ConfigDto, CredentialInput, CredentialPatch, DataDto,
-    DisconnectOutcome, DisconnectPreviewDto, ExportDto, ImportItemDto, ImportParseDto,
+    DeviceDto, DisconnectOutcome, DisconnectPreviewDto, ExportDto, ImportItemDto, ImportParseDto,
     ImportResultDto, LinkPollDto, LinkStartDto, LinkStatusDto, OtpauthFieldsDto, PendingLinkDto,
     PolicyStatusDto, StatusDto, SyncReport,
 };
@@ -268,6 +268,14 @@ impl Core {
         csv: Option<String>,
     ) -> Result<String, CoreError> {
         self.0.phone_set_credentials(http.as_ref(), id, csv)
+    }
+
+    pub fn devices_list(&self, http: Arc<dyn Http>) -> Result<Vec<DeviceDto>, CoreError> {
+        self.0.devices_list(http.as_ref())
+    }
+
+    pub fn device_revoke(&self, http: Arc<dyn Http>, id: String) -> Result<(), CoreError> {
+        self.0.device_revoke(http.as_ref(), id)
     }
 }
 

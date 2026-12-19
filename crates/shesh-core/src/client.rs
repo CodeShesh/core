@@ -22,6 +22,7 @@ struct Wire {
     unlinked_code: &'static str,
     relink_code: &'static str,
     replaced_key_code: &'static str,
+    device_not_found_code: &'static str,
     export_app: &'static str,
     analytics_hostname: &'static str,
     user_agent_product: &'static str,
@@ -44,6 +45,7 @@ const DESKTOP: Wire = Wire {
     unlinked_code: "desktop_unlinked",
     relink_code: "desktop_transport_key_required",
     replaced_key_code: "desktop_transport_token_stale",
+    device_not_found_code: "desktop_device_not_found",
     export_app: "code-shesh-desktop",
     analytics_hostname: "desktop",
     user_agent_product: "CodeSheshDesktop",
@@ -66,6 +68,7 @@ const ANDROID: Wire = Wire {
     unlinked_code: "android_unlinked",
     relink_code: "android_transport_key_required",
     replaced_key_code: "android_transport_token_stale",
+    device_not_found_code: "android_device_not_found",
     export_app: "code-shesh-android",
     analytics_hostname: "android",
     user_agent_product: "CodeSheshAndroid",
@@ -147,6 +150,10 @@ impl ClientKind {
         self.wire().replaced_key_code
     }
 
+    pub fn device_not_found_code(self) -> &'static str {
+        self.wire().device_not_found_code
+    }
+
     pub fn export_app(self) -> &'static str {
         self.wire().export_app
     }
@@ -191,6 +198,7 @@ mod tests {
         assert_eq!(c.unlinked_code(), "desktop_unlinked");
         assert_eq!(c.relink_code(), "desktop_transport_key_required");
         assert_eq!(c.replaced_key_code(), "desktop_transport_token_stale");
+        assert_eq!(c.device_not_found_code(), "desktop_device_not_found");
         assert_eq!(c.export_app(), "code-shesh-desktop");
         assert_eq!(c.analytics_hostname(), "desktop");
         assert_eq!(c.user_agent("1.2.3"), "CodeSheshDesktop/1.2.3");
@@ -223,6 +231,7 @@ mod tests {
         assert_eq!(c.unlinked_code(), "android_unlinked");
         assert_eq!(c.relink_code(), "android_transport_key_required");
         assert_eq!(c.replaced_key_code(), "android_transport_token_stale");
+        assert_eq!(c.device_not_found_code(), "android_device_not_found");
         assert_eq!(c.export_app(), "code-shesh-android");
         assert_eq!(c.analytics_hostname(), "android");
         assert_eq!(c.user_agent("1.2.3"), "CodeSheshAndroid/1.2.3");

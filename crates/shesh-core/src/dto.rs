@@ -353,6 +353,16 @@ pub struct AccountUnlinkedDto {
 }
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceDto {
+    pub id: String,
+    pub name: Option<String>,
+    pub app_version: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub is_this_device: bool,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SyncReport {
     pub pulled: u32,
