@@ -293,6 +293,12 @@ fn is_totp_type(otp_type: Option<&str>) -> bool {
         .is_none_or(|t| t.eq_ignore_ascii_case("totp"))
 }
 
+fn names_another_otp_type(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("hotp") || t.eq_ignore_ascii_case("steam"))
+}
+
 fn link_type(uri: &str) -> Option<&str> {
     let (scheme, rest) = uri.split_once("://")?;
     if scheme.eq_ignore_ascii_case("steam") {
@@ -304,15 +310,12 @@ fn link_type(uri: &str) -> Option<&str> {
     rest.split(['/', '?']).next()
 }
 
-pub fn is_totp_link(uri: &str) -> bool {
-    is_totp_type(link_type(uri))
-}
-
 fn link_entry(uri: &str) -> Option<Entry> {
-    if !is_totp_link(uri) {
-        return Some(Entry::OtherType);
+    match parse_otpauth_uri(uri) {
+        Ok(item) => Some(Entry::Totp(item)),
+        Err(LinkError::OtherType) => Some(Entry::OtherType),
+        Err(LinkError::Unreadable) => None,
     }
-    parse_otpauth_uri(uri).map(Entry::Totp)
 }
 
 fn is_otp_link(text: &str) -> bool {
@@ -389,9 +392,15 @@ pub struct OtpauthLink {
     pub period: Option<String>,
 }
 
-pub fn parse_otpauth_uri(uri: &str) -> Option<ImportItem> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkError {
+    OtherType,
+    Unreadable,
+}
+
+pub fn parse_otpauth_uri(uri: &str) -> Result<ImportItem, LinkError> {
     let link = read_otpauth_uri(uri)?;
-    Some(import_item(
+    Ok(import_item(
         &link.label,
         &link.account,
         &link.secret,
@@ -405,7 +414,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Option<ImportItem> {
     ))
 }
 
-pub fn read_otpauth_uri(uri: &str) -> Option<OtpauthLink> {
+pub fn read_otpauth_uri(uri: &str) -> Result<OtpauthLink, LinkError> {
     let (path, pairs) = split_uri(uri);
     let mut secret = String::new();
     let mut issuer = String::new();
@@ -418,18 +427,22 @@ pub fn read_otpauth_uri(uri: &str) -> Option<OtpauthLink> {
             _ => {}
         }
     }
-    let secret = normalize_secret(&secret);
-    if secret.is_empty() {
-        return None;
-    }
     let param = |name: &str| {
         pairs
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| pct_decode(v))
     };
+    let steam_encoded = param("encoder").is_some_and(|e| e.trim().eq_ignore_ascii_case("steam"));
+    if steam_encoded || !is_totp_type(link_type(uri)) {
+        return Err(LinkError::OtherType);
+    }
+    let secret = normalize_secret(&secret);
+    if secret.is_empty() {
+        return Err(LinkError::Unreadable);
+    }
     let (label, account) = split_label_component(&issuer, &path, true);
-    Some(OtpauthLink {
+    Ok(OtpauthLink {
         label,
         account,
         secret,
@@ -784,7 +797,7 @@ pub fn parse_json(text: &str) -> Option<ParsedImport> {
 fn extract_generic_array(arr: &[serde_json::Value]) -> ParsedImport {
     let mut parsed = ParsedImport::default();
     for item in arr {
-        if !is_totp_type(json_otp_type(Some(item), &["type", "kind"])) {
+        if names_another_otp_type(json_otp_type(Some(item), &["type", "kind"])) {
             parsed.extend([Entry::OtherType]);
             continue;
         }
@@ -876,20 +889,17 @@ pub fn parse_csv(text: &str) -> Option<ParsedImport> {
                     .unwrap_or_default()],
                 "Imported Code",
             );
-            let raw_secret = || {
-                Entry::Totp(import_item(
+            if is_otp_link(totp) {
+                parsed.extend(link_entry(totp));
+            } else if normalize_secret(totp).len() >= 8 {
+                parsed.extend([Entry::Totp(import_item(
                     &name,
                     "",
                     totp,
                     None,
                     Vec::new(),
                     OtpParams::default(),
-                ))
-            };
-            if is_otp_link(totp) {
-                parsed.extend([link_entry(totp).unwrap_or_else(raw_secret)]);
-            } else if normalize_secret(totp).len() >= 8 {
-                parsed.extend([raw_secret()]);
+                ))]);
             }
         }
         return Some(parsed);
@@ -903,11 +913,16 @@ pub fn parse_csv(text: &str) -> Option<ParsedImport> {
     let algorithm_idx = find_any(&["algorithm", "algo"]);
     let digits_idx = find("digits");
     let period_idx = find_any(&["period", "timer", "timestep"]);
+    let type_idx = find_any(&["type", "kind"]);
 
-    let mut items = Vec::new();
+    let mut parsed = ParsedImport::default();
     for line in &lines[1..] {
         let cols = parse_csv_line(line);
         let get = |idx: Option<usize>| idx.and_then(|i| cols.get(i)).cloned().unwrap_or_default();
+        if names_another_otp_type(Some(&get(type_idx))) {
+            parsed.extend([Entry::OtherType]);
+            continue;
+        }
         let secret = normalize_secret(&get(Some(secret_idx)));
         if secret.len() < 8 {
             continue;
@@ -939,16 +954,16 @@ pub fn parse_csv(text: &str) -> Option<ParsedImport> {
         };
 
         let (algorithm, digits, period) = (get(algorithm_idx), get(digits_idx), get(period_idx));
-        items.push(import_item(
+        parsed.extend([Entry::Totp(import_item(
             &label,
             &account,
             &secret,
             Some(get(logo_idx)),
             Vec::new(),
             OtpParams::from_text(Some(&algorithm), Some(&digits), Some(&period)),
-        ));
+        ))]);
     }
-    Some(ParsedImport { items, skipped: 0 })
+    Some(parsed)
 }
 
 fn parse_csv_line(line: &str) -> Vec<String> {
@@ -1655,7 +1670,7 @@ mod tests {
             ),
         ];
         for (uri, label, account) in cases {
-            let item = parse_otpauth_uri(uri).unwrap_or_else(|| panic!("{uri} did not parse"));
+            let item = parse_otpauth_uri(uri).unwrap_or_else(|_| panic!("{uri} did not parse"));
             assert_eq!(
                 (item.label.as_str(), item.account.as_deref()),
                 (label, account),
@@ -2227,11 +2242,13 @@ mod tests {
         "google-migration",
         "bitwarden",
         "otpauth-links",
+        "csv-with-type",
     ];
 
     fn other_types_of(format: &str) -> &'static [&'static str] {
         match format {
             "raivo" | "google-migration" => &["hotp"],
+            "bitwarden" | "otpauth-links" => &["hotp", "steam", "steam-encoder"],
             _ => &["hotp", "steam"],
         }
     }
@@ -2258,6 +2275,9 @@ mod tests {
         match otp_type {
             "steam" => format!("steam://{secret}"),
             "hotp" => format!("otpauth://hotp/{name}?secret={secret}&issuer={name}&counter=0"),
+            "steam-encoder" => {
+                format!("otpauth://totp/{name}?secret={secret}&issuer={name}&encoder=Steam")
+            }
             _ => format!("otpauth://totp/{name}?secret={secret}&issuer={name}"),
         }
     }
@@ -2310,6 +2330,13 @@ mod tests {
                 .map(|(t, n, s)| link_of(t, n, s))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            "csv-with-type" => {
+                let mut csv = String::from("name,secret,type\n");
+                for (t, n, s) in entries {
+                    csv.push_str(&format!("{n},{s},{}\n", upper(t)));
+                }
+                csv
+            }
             other => panic!("no builder for {other}"),
         }
     }
@@ -2327,14 +2354,11 @@ mod tests {
                 .iter()
                 .map(|(t, n, s)| (t.as_str(), n.as_str(), s.as_str()))
                 .collect();
-            let file = file_in(format, &entries);
+            let parsed = parse_import(&file_in(format, &entries));
             assert_eq!(
-                parse_import(&file),
-                ParsedImport {
-                    items: vec![],
-                    skipped: entries.len() as u32
-                },
-                "{format}:\n{file}"
+                (parsed.items.len(), parsed.skipped),
+                (0, entries.len() as u32),
+                "{format}"
             );
         }
     }
@@ -2354,20 +2378,16 @@ mod tests {
                     .map(|(t, n, s)| (t.as_str(), n.as_str(), s.as_str())),
             );
             entries.push(("totp", "Last", last.as_str()));
-            let file = file_in(format, &entries);
-
-            let parsed = parse_import(&file);
-            let imported: Vec<(&str, &str)> = parsed
+            let parsed = parse_import(&file_in(format, &entries));
+            let labels: Vec<&str> = parsed.items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, ["First", "Last"], "{format}");
+            let secrets: Vec<&str> = parsed
                 .items
                 .iter()
-                .map(|i| (i.label.as_str(), i.secret_base32.as_str()))
+                .map(|i| i.secret_base32.as_str())
                 .collect();
-            assert_eq!(
-                imported,
-                [("First", first.as_str()), ("Last", last.as_str())],
-                "{format}:\n{file}"
-            );
-            assert_eq!(parsed.skipped, others.len() as u32, "{format}:\n{file}");
+            assert!(secrets == [first.as_str(), last.as_str()], "{format}");
+            assert_eq!(parsed.skipped, others.len() as u32, "{format}");
         }
     }
 
@@ -2385,6 +2405,23 @@ mod tests {
     }
 
     #[test]
+    fn a_generic_type_column_skips_only_another_otp_type() {
+        let (login, hotp) = (random_secret(), random_secret());
+        let csv = format!("name,secret,type\nWeb,{login},login\nCounter,{hotp},HOTP\n");
+        let json = serde_json::json!([
+            { "name": "Web", "secret": login, "type": "login" },
+            { "name": "Counter", "secret": hotp, "type": "hotp" },
+        ])
+        .to_string();
+        for (format, text) in [("csv", csv), ("json", json)] {
+            let parsed = parse_import(&text);
+            let labels: Vec<&str> = parsed.items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!((labels, parsed.skipped), (vec!["Web"], 1), "{format}");
+            assert!(parsed.items[0].secret_base32 == login, "{format}");
+        }
+    }
+
+    #[test]
     fn an_encrypted_aegis_vault_counts_the_entries_it_skips() {
         let (kept, skipped) = (random_secret(), random_secret());
         let db = file_in(
@@ -2396,7 +2433,55 @@ mod tests {
         let vault = encrypt_aegis_vault(&db, &password).unwrap();
         let parsed = parse_aegis_encrypted(&vault, &password).unwrap();
         assert_eq!(parsed.items.len(), 1);
-        assert_eq!(parsed.items[0].secret_base32, kept);
+        assert!(parsed.items[0].secret_base32 == kept);
         assert_eq!(parsed.skipped, 1);
+    }
+
+    #[test]
+    fn a_bitwarden_link_without_a_secret_is_dropped_not_read_as_a_raw_secret() {
+        let (raw, hotp) = (random_secret(), random_secret());
+        let csv = format!(
+            "type,name,login_totp\n\
+             login,Broken,otpauth://totp/Broken?issuer=Broken\n\
+             login,Raw,{raw}\n\
+             login,Counter,{}\n",
+            link_of("hotp", "Counter", &hotp)
+        );
+        let parsed = parse_import(&csv);
+        let labels: Vec<&str> = parsed.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["Raw"]);
+        assert!(parsed.items[0].secret_base32 == raw);
+        assert_eq!(parsed.skipped, 1);
+    }
+
+    #[test]
+    fn link_decoding_itself_refuses_every_type_but_totp() {
+        let secret = random_secret();
+        let refused = [
+            ("hotp", link_of("hotp", "Acme", &secret)),
+            ("steam scheme", link_of("steam", "Acme", &secret)),
+            ("steam encoder", link_of("steam-encoder", "Acme", &secret)),
+            (
+                "lower-case steam encoder",
+                format!("otpauth://totp/Acme?secret={secret}&encoder=steam"),
+            ),
+        ];
+        for (kind, link) in refused {
+            assert_eq!(
+                parse_otpauth_uri(&link).err(),
+                Some(LinkError::OtherType),
+                "{kind}"
+            );
+            assert_eq!(
+                read_otpauth_uri(&link).err(),
+                Some(LinkError::OtherType),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            parse_otpauth_uri("otpauth://totp/Acme?issuer=Acme").err(),
+            Some(LinkError::Unreadable)
+        );
+        assert!(parse_otpauth_uri(&link_of("totp", "Acme", &secret)).is_ok());
     }
 }

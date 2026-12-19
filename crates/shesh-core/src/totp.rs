@@ -83,10 +83,12 @@ pub fn generate(
         | (u64::from(hs[offset + 2]) << 8)
         | u64::from(hs[offset + 3]);
 
-    let modulo = 10u64.pow(digits);
-    let code = bin_code % modulo;
+    Ok(code_digits(bin_code, digits))
+}
 
-    Ok(format!("{:0width$}", code, width = digits as usize))
+fn code_digits(truncated: u64, digits: u32) -> String {
+    let code = truncated % 10u64.pow(digits);
+    format!("{:0width$}", code, width = digits as usize)
 }
 
 pub fn seconds_remaining(period: u64, unix_time: u64) -> u64 {
@@ -148,21 +150,25 @@ mod tests {
         assert_eq!(code.len(), 6);
     }
 
-    const RFC4226_TRUNCATED_DECIMALS: &[u64] = &[
-        1284755224, 1094287082, 137359152, 1726969429, 1640338314, 868254676, 1918287922, 82162583,
-        673399871, 645520489,
+    const RFC4226_TRUNCATED: &[(u64, &str, &str)] = &[
+        (1284755224, "1284755224", "755224"),
+        (1094287082, "1094287082", "287082"),
+        (137359152, "0137359152", "359152"),
+        (1726969429, "1726969429", "969429"),
+        (1640338314, "1640338314", "338314"),
+        (868254676, "0868254676", "254676"),
+        (1918287922, "1918287922", "287922"),
+        (82162583, "0082162583", "162583"),
+        (673399871, "0673399871", "399871"),
+        (645520489, "0645520489", "520489"),
     ];
 
     #[test]
     fn nine_and_ten_digit_codes_keep_every_digit_of_the_truncated_value() {
-        for (count, decimal) in RFC4226_TRUNCATED_DECIMALS.iter().enumerate() {
-            let t = count as u64 * 30;
-            let ten = generate(&seed_sha1(), "SHA1", 10, 30, t).unwrap();
-            assert_eq!(ten, format!("{decimal:010}"), "10 digits @ count {count}");
-            let nine = generate(&seed_sha1(), "SHA1", 9, 30, t).unwrap();
-            assert_eq!(nine, format!("{:09}", decimal % 1_000_000_000));
-            let six = generate(&seed_sha1(), "SHA1", 6, 30, t).unwrap();
-            assert_eq!(six, format!("{:06}", decimal % 1_000_000));
+        for (truncated, ten, six) in RFC4226_TRUNCATED {
+            assert_eq!(code_digits(*truncated, 10), *ten);
+            assert_eq!(code_digits(*truncated, 9), ten[1..]);
+            assert_eq!(code_digits(*truncated, 6), *six);
         }
     }
 

@@ -781,12 +781,10 @@ impl Core {
     }
 
     pub fn otpauth_link_fields(&self, text: String) -> Result<Option<OtpauthFieldsDto>, CoreError> {
-        let text = text.trim();
-        if !crate::portable::is_totp_link(text) {
-            return Err("unsupported_otp_type".into());
-        }
-        let Some(link) = crate::portable::read_otpauth_uri(text) else {
-            return Ok(None);
+        let link = match crate::portable::read_otpauth_uri(text.trim()) {
+            Ok(link) => link,
+            Err(crate::portable::LinkError::OtherType) => return Err("unsupported_otp_type".into()),
+            Err(crate::portable::LinkError::Unreadable) => return Ok(None),
         };
         let algorithm = link.algorithm.map_or_else(
             || crate::portable::DEFAULT_ALGORITHM.to_string(),
@@ -2117,7 +2115,7 @@ mod tests {
         let items = core
             .import_parse_encrypted(sealed.content.clone(), export_password)
             .unwrap();
-        assert_eq!(items.items[0].secret_base32, secret);
+        assert!(items.items[0].secret_base32 == secret);
         assert_eq!(
             code(core.import_parse_bytes(sealed.content, "backup.json".into())),
             "import_password_required"
@@ -2171,33 +2169,38 @@ mod tests {
     #[test]
     fn a_hotp_or_steam_link_pasted_or_scanned_is_counted_and_never_read_as_a_code() {
         let (_dir, core, _password) = unlocked_core();
-        let only_skipped = ImportParseDto {
-            items: vec![],
-            skipped: 1,
-        };
-        for link in [
-            format!(
-                "otpauth://hotp/Acme:me@example.com?secret={}&issuer=Acme&counter=0",
-                secret()
+        let cases = [
+            (
+                "hotp with label",
+                format!(
+                    "otpauth://hotp/Acme:me@example.com?secret={}&issuer=Acme&counter=0",
+                    secret()
+                ),
             ),
-            format!("otpauth://hotp?secret={}&counter=1", secret()),
-            format!("steam://{}", secret()),
-        ] {
-            assert_eq!(
-                core.import_parse_text(link.clone()).unwrap(),
-                only_skipped,
-                "{link}"
-            );
+            (
+                "hotp without label",
+                format!("otpauth://hotp?secret={}&counter=1", secret()),
+            ),
+            ("steam scheme", format!("steam://{}", secret())),
+            (
+                "totp with steam encoder",
+                format!(
+                    "otpauth://totp/Steam:me?secret={}&issuer=Steam&encoder=steam",
+                    secret()
+                ),
+            ),
+        ];
+        for (kind, link) in cases {
+            let pasted = core.import_parse_text(link.clone()).unwrap();
+            assert_eq!((pasted.items.len(), pasted.skipped), (0, 1), "{kind}");
             let png = crate::qr::tests::qr_png_bytes(&link);
+            let scanned = core.import_parse_bytes(png, "shot.png".into()).unwrap();
+            assert_eq!((scanned.items.len(), scanned.skipped), (0, 1), "{kind}");
+            let refusal = core.otpauth_link_fields(link).err();
             assert_eq!(
-                core.import_parse_bytes(png, "shot.png".into()).unwrap(),
-                only_skipped,
-                "{link}"
-            );
-            assert_eq!(
-                code(core.otpauth_link_fields(link.clone())),
-                "unsupported_otp_type",
-                "{link}"
+                refusal.as_ref().map(CoreError::code),
+                Some("unsupported_otp_type"),
+                "{kind}"
             );
         }
     }
