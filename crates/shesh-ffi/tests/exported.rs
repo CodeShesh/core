@@ -202,6 +202,17 @@ fn account_calls_without_a_link_send_nothing() {
             .code(),
         "not_linked"
     );
+    assert_eq!(
+        core.phone_assign(
+            http.clone(),
+            core.install_state().unwrap().install_id,
+            Vec::new(),
+            Vec::new()
+        )
+        .unwrap_err()
+        .code(),
+        "not_linked"
+    );
     assert!(http.sent().is_empty());
 }
 

@@ -48,6 +48,8 @@ const DEVICE_NOT_FOUND_ERR: &str = "device_not_found";
 
 const DEVICE_IS_THIS_DEVICE_ERR: &str = "device_is_this_device";
 
+const CREDENTIAL_NOT_SYNCED_ERR: &str = "credential_not_synced";
+
 const SAVE_FAILED_ERRS: [&str; 3] = ["io_error", "serialization_error", "crypto_error"];
 
 const SUSPENSION_ERRS: [&str; 2] = [sync::DENIED_ACCOUNT_SUSPENDED, sync::DENIED_ORG_SUSPENDED];
@@ -188,6 +190,12 @@ struct AuthedCall<'a> {
     server: String,
     token: String,
     tp: TransportCtx,
+}
+
+struct Assignment<'a> {
+    call: AuthedCall<'a>,
+    add: Vec<String>,
+    remove: Vec<String>,
 }
 
 impl Http for Operation<'_> {
@@ -522,6 +530,90 @@ impl DeviceRow {
             last_seen_at: self.last_seen,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct PhoneRow {
+    id: String,
+    totp_credential_ids: Option<String>,
+}
+
+fn listed_phone(
+    answer: &serde_json::Value,
+    phone_id: Uuid,
+) -> Result<(serde_json::Value, Option<String>), CoreError> {
+    let rows = answer.as_array().ok_or("request_failed")?;
+    rows.iter()
+        .find_map(|row| {
+            let phone = PhoneRow::deserialize(row).ok()?;
+            (Uuid::parse_str(&phone.id).ok()? == phone_id)
+                .then(|| (row.clone(), phone.totp_credential_ids))
+        })
+        .ok_or_else(|| "not_found".into())
+}
+
+#[derive(Deserialize)]
+struct PulledCredentialIds {
+    credentials: Vec<PulledCredentialId>,
+    #[serde(default)]
+    withheld_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PulledCredentialId {
+    id: String,
+}
+
+fn account_credential_ids(pull: &serde_json::Value) -> Result<Vec<String>, CoreError> {
+    let pulled = PulledCredentialIds::deserialize(pull).map_err(|_| "request_failed")?;
+    Ok(pulled
+        .credentials
+        .into_iter()
+        .map(|c| c.id)
+        .chain(pulled.withheld_ids)
+        .collect())
+}
+
+fn csv_credential_ids(csv: &str) -> Vec<String> {
+    csv.split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn credential_server_ids(v: &Vault, local_ids: &[String]) -> Result<Vec<String>, CoreError> {
+    local_ids
+        .iter()
+        .map(|id| {
+            let id = parse_id(id)?;
+            let credential = v
+                .data()
+                .credentials
+                .iter()
+                .find(|c| c.id == id && !c.deleted)
+                .ok_or("not_found")?;
+            credential
+                .server_id
+                .clone()
+                .filter(|sid| !crate::legacy_ids::is_integer_id(sid))
+                .ok_or_else(|| CREDENTIAL_NOT_SYNCED_ERR.into())
+        })
+        .collect()
+}
+
+fn assigned_after(base: &[String], add: Vec<String>, remove: &[String]) -> Vec<String> {
+    let mut next: Vec<String> = base
+        .iter()
+        .filter(|id| !remove.contains(id))
+        .cloned()
+        .collect();
+    for id in add {
+        if !next.contains(&id) {
+            next.push(id);
+        }
+    }
+    next
 }
 
 fn awaits_answer(pending: &PendingLink) -> bool {
@@ -2084,13 +2176,13 @@ impl Core {
         body: Option<&serde_json::Value>,
         answered: impl FnOnce(&mut State, &serde_json::Value),
     ) -> Result<serde_json::Value, CoreError> {
-        let call = self.authed_call(http, &mut *self.lock_state()?)?;
-        self.send_authed(call, method, path, body, answered)
+        let mut call = self.authed_call(http, &mut *self.lock_state()?)?;
+        self.send_authed(&mut call, method, path, body, answered)
     }
 
     fn send_authed(
         &self,
-        call: AuthedCall,
+        call: &mut AuthedCall,
         method: &str,
         path: &str,
         body: Option<&serde_json::Value>,
@@ -2100,10 +2192,11 @@ impl Core {
             op,
             server,
             token,
-            mut tp,
+            tp,
         } = call;
-        let client = self.api_client(&op, false);
-        match send_api_once(&client, &server, method, path, &token, body, &tp) {
+        let op = &*op;
+        let client = self.api_client(op, false);
+        match send_api_once(&client, server, method, path, token, body, tp) {
             Ok(v) => {
                 let mut state = op.current_state()?;
                 net_observe(&mut state, true);
@@ -2116,7 +2209,7 @@ impl Core {
             }
             Err(ApiErr::Suspended(code)) => {
                 net_observe(&mut *op.current_state()?, true);
-                Err(self.suspended_code(&op, code))
+                Err(self.suspended_code(op, code))
             }
             Err(ApiErr::Network) => {
                 net_observe(&mut *op.current_state()?, false);
@@ -2127,9 +2220,9 @@ impl Core {
                 net_observe(&mut state, true);
                 Err(require_relink(&mut state).into())
             }
-            Err(ApiErr::Unlinked) => Err(self.unlinked_code(&op)),
+            Err(ApiErr::Unlinked) => Err(self.unlinked_code(op)),
             Err(ApiErr::Cancelled) => Err(op.cancelled()),
-            Err(ApiErr::Unauthorized) => match refresh_token(&client, &server, &token, &tp) {
+            Err(ApiErr::Unauthorized) => match refresh_token(&client, server, token, tp) {
                 RefreshOutcome::Token {
                     token: new_token,
                     server_public_key,
@@ -2137,8 +2230,9 @@ impl Core {
                     if let Some(key) = &server_public_key {
                         tp.server_public_key = key.clone();
                     }
-                    self.persist_refresh(&op, new_token.clone(), server_public_key)?;
-                    match send_api_once(&client, &server, method, path, &new_token, body, &tp) {
+                    *token = new_token.clone();
+                    self.persist_refresh(op, new_token, server_public_key)?;
+                    match send_api_once(&client, server, method, path, token, body, tp) {
                         Ok(v) => {
                             answered(&mut *op.current_state()?, &v);
                             Ok(v)
@@ -2147,8 +2241,8 @@ impl Core {
                             op.ensure_current()?;
                             Err(code.into())
                         }
-                        Err(ApiErr::Unlinked) => Err(self.unlinked_code(&op)),
-                        Err(ApiErr::Suspended(code)) => Err(self.suspended_code(&op, code)),
+                        Err(ApiErr::Unlinked) => Err(self.unlinked_code(op)),
+                        Err(ApiErr::Suspended(code)) => Err(self.suspended_code(op, code)),
                         Err(ApiErr::RelinkRequired) => {
                             Err(require_relink(&mut *op.current_state()?).into())
                         }
@@ -2159,8 +2253,8 @@ impl Core {
                         }
                     }
                 }
-                RefreshOutcome::Unlinked => Err(self.unlinked_code(&op)),
-                RefreshOutcome::Suspended(code) => Err(self.suspended_code(&op, code)),
+                RefreshOutcome::Unlinked => Err(self.unlinked_code(op)),
+                RefreshOutcome::Suspended(code) => Err(self.suspended_code(op, code)),
                 RefreshOutcome::Refused => {
                     op.current_state()?.needs_reauth = true;
                     Err("reauth_required".into())
@@ -2260,6 +2354,62 @@ impl Core {
             .map(|v| v.to_string())
     }
 
+    pub fn phone_assign(
+        &self,
+        http: &dyn Http,
+        phone_id: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+    ) -> Result<String, CoreError> {
+        let phone_id = parse_id(&phone_id)?;
+        let mut assignment = self.assignment(http, &add, &remove)?;
+        self.send_assignment(&mut assignment, phone_id)
+    }
+
+    fn assignment<'a>(
+        &'a self,
+        http: &'a dyn Http,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<Assignment<'a>, CoreError> {
+        let mut state = self.lock_state()?;
+        link_snapshot(&state)?;
+        let v = state.vault.as_ref().ok_or("locked")?;
+        let add = credential_server_ids(v, add)?;
+        let remove = credential_server_ids(v, remove)?;
+        Ok(Assignment {
+            call: self.authed_call(http, &mut state)?,
+            add,
+            remove,
+        })
+    }
+
+    fn send_assignment(
+        &self,
+        assignment: &mut Assignment,
+        phone_id: Uuid,
+    ) -> Result<String, CoreError> {
+        let call = &mut assignment.call;
+        let phones = self.send_authed(call, "GET", PHONES_ROUTE, None, |_, _| {})?;
+        let (phone, assigned) = listed_phone(&phones, phone_id)?;
+        let base = match assigned {
+            Some(csv) => csv_credential_ids(&csv),
+            None => {
+                let sync_route = self.host.client.sync_route();
+                let pull = self.send_authed(call, "GET", sync_route, None, |_, _| {})?;
+                account_credential_ids(&pull)?
+            }
+        };
+        let next = assigned_after(&base, assignment.add.clone(), &assignment.remove);
+        if next == base {
+            return Ok(phone.to_string());
+        }
+        let path = format!("{PHONES_ROUTE}/{phone_id}/credential");
+        let body = json!({ "totp_credential_ids": next.join(",") });
+        self.send_authed(call, "PATCH", &path, Some(&body), |_, _| {})
+            .map(|v| v.to_string())
+    }
+
     pub fn devices_list(&self, http: &dyn Http) -> Result<Vec<DeviceDto>, CoreError> {
         let kind = self.host.client;
         let mut listed = None;
@@ -2315,10 +2465,10 @@ impl Core {
         if Self::listed_own_row(&*self.lock_state()?).is_none() {
             self.devices_list(http)?;
         }
-        let call = self.revoke_call(http, id)?;
+        let mut call = self.revoke_call(http, id)?;
         let kind = self.host.client;
         let path = kind.device_route(&id.to_string());
-        match self.send_authed(call, "DELETE", &path, None, |_, _| {}) {
+        match self.send_authed(&mut call, "DELETE", &path, None, |_, _| {}) {
             Err(e) if e.code() == kind.device_not_found_code() => Err(DEVICE_NOT_FOUND_ERR.into()),
             answer => answer.map(drop),
         }
@@ -4350,6 +4500,433 @@ mod tests {
         }
     }
 
+    struct PhoneCodes {
+        account: Linked,
+        own: Vec<String>,
+    }
+
+    fn phone_codes(kind: ClientKind) -> PhoneCodes {
+        let account = linked(kind);
+        let own: Vec<String> = (0..3).map(|_| random_id()).collect();
+        synced(
+            &account,
+            pull_body(own.iter().map(|id| server_credential(id, "Own")).collect()),
+        );
+        PhoneCodes { account, own }
+    }
+
+    impl PhoneCodes {
+        fn local(&self, server_id: &str) -> String {
+            with_vault(&self.account.core, |v| {
+                v.data()
+                    .credentials
+                    .iter()
+                    .find(|c| c.server_id.as_deref() == Some(server_id))
+                    .unwrap()
+                    .id
+                    .to_string()
+            })
+        }
+
+        fn server(&self, phone: &Value, pull: Value) -> FakeHttp {
+            let wire = self.account.wire.clone();
+            let phones = json!([{ "id": random_id(), "totp_credential_ids": "" }, phone]);
+            FakeHttp::answering(move |req| {
+                let path = path_of(req);
+                if path == PHONES_ROUTE {
+                    return Ok(wire.sealed(req, 200, &phones));
+                }
+                if path == wire.kind.sync_route() {
+                    return Ok(wire.sealed(req, 200, &pull));
+                }
+                Ok(wire.sealed(req, 200, &json!({ "patched": wire.opened(req) })))
+            })
+        }
+
+        fn assign(
+            &self,
+            http: &FakeHttp,
+            phone: &Value,
+            add: &[&str],
+            remove: &[&str],
+        ) -> Result<Value, CoreError> {
+            let locals = |ids: &[&str]| ids.iter().map(|id| self.local(id)).collect();
+            self.account
+                .core
+                .phone_assign(
+                    http,
+                    phone["id"].as_str().unwrap().to_string(),
+                    locals(add),
+                    locals(remove),
+                )
+                .map(|text| serde_json::from_str(&text).unwrap())
+        }
+    }
+
+    fn phone(assigned: Option<String>) -> Value {
+        json!({ "id": random_id(), "phone_e164": "+15550100", "totp_credential_ids": assigned })
+    }
+
+    fn shared_credential(id: &str) -> Value {
+        let mut shared = server_credential(id, "Shared");
+        shared["is_shared"] = json!(true);
+        shared
+    }
+
+    fn patched_csv(account: &Linked, http: &FakeHttp) -> Vec<Value> {
+        http.sent()
+            .iter()
+            .filter(|req| req.method == "PATCH")
+            .map(|req| account.wire.opened(req)["totp_credential_ids"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn removing_a_code_from_an_all_codes_phone_keeps_every_other_account_code_in_server_order() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let codes = phone_codes(kind);
+            let [a, b, c] = [&codes.own[0], &codes.own[1], &codes.own[2]];
+            let unseen = random_id();
+            let shared = random_id();
+            let withheld = random_id();
+            let mut pull = pull_body(vec![
+                server_credential(&unseen, "Website only"),
+                server_credential(a, "Own"),
+                shared_credential(&shared),
+                server_credential(b, "Own"),
+                server_credential(c, "Own"),
+            ]);
+            pull["withheld_ids"] = json!([withheld]);
+            let all = phone(None);
+            let http = codes.server(&all, pull);
+
+            let answer = codes.assign(&http, &all, &[], &[b]).unwrap();
+
+            let csv = format!("{unseen},{a},{shared},{c},{withheld}");
+            assert_eq!(
+                answer,
+                json!({ "patched": { "totp_credential_ids": csv.clone() } })
+            );
+            assert_eq!(
+                sent_lines(&http),
+                [
+                    format!("GET {PHONES_ROUTE}"),
+                    format!("GET {}", kind.sync_route()),
+                    format!(
+                        "PATCH {PHONES_ROUTE}/{}/credential",
+                        all["id"].as_str().unwrap()
+                    ),
+                ]
+            );
+            assert_eq!(patched_csv(&codes.account, &http), [json!(csv)]);
+        }
+    }
+
+    #[test]
+    fn an_explicit_phone_keeps_unknown_codes_and_its_order_and_appends_the_added_code() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let [a, b, c] = [&codes.own[0], &codes.own[1], &codes.own[2]];
+        let (first, second) = (random_id(), random_id());
+        let explicit = phone(Some(format!("{first}, {a},{second},{b}")));
+        let http = codes.server(&explicit, json!({}));
+
+        codes.assign(&http, &explicit, &[c], &[a]).unwrap();
+
+        assert_eq!(
+            patched_csv(&codes.account, &http),
+            [json!(format!("{first},{second},{b},{c}"))]
+        );
+        assert!(!sent_lines(&http).contains(&format!("GET {}", ClientKind::Desktop.sync_route())));
+
+        let last = phone(Some(a.clone()));
+        let http = codes.server(&last, json!({}));
+        codes.assign(&http, &last, &[], &[a]).unwrap();
+        assert_eq!(patched_csv(&codes.account, &http), [json!("")]);
+    }
+
+    #[test]
+    fn an_assignment_that_changes_nothing_sends_no_patch_and_returns_the_phone() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let [a, b, c] = [&codes.own[0], &codes.own[1], &codes.own[2]];
+        let pull = pull_body(
+            codes
+                .own
+                .iter()
+                .map(|id| server_credential(id, "Own"))
+                .collect(),
+        );
+        let explicit = phone(Some(format!("{a},{b}")));
+        let all = phone(None);
+
+        for (assigned, add, remove) in [
+            (&explicit, a, None),
+            (&explicit, a, Some(c)),
+            (&all, b, None),
+            (&all, c, None),
+        ] {
+            let http = codes.server(assigned, pull.clone());
+            let remove: Vec<&str> = remove.map(String::as_str).into_iter().collect();
+
+            let answer = codes.assign(&http, assigned, &[add], &remove).unwrap();
+
+            assert_eq!(&answer, assigned);
+            assert!(patched_csv(&codes.account, &http).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_unsynced_or_unknown_code_is_refused_before_any_request() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let core = &codes.account.core;
+        let synced_code = codes.local(&codes.own[0]);
+        let unsent = add_local(core, "Unsent");
+        let unsettled = add_local(core, "Unsettled");
+        let legacy = codes.local(&codes.own[1]);
+        let deleted = codes.local(&codes.own[2]);
+        core.edit(|v| {
+            for c in v.data_mut().credentials.iter_mut() {
+                if c.id.to_string() == unsettled {
+                    c.mark_create_sent();
+                }
+                if c.id.to_string() == legacy {
+                    c.server_id = Some(rand::random::<u32>().to_string());
+                }
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+        core.credential_delete(deleted.clone()).unwrap();
+        assert!(stored(core, &deleted).is_some());
+        let http = FakeHttp::answering(|_| Ok(plain(200, "[]")));
+        let assign = |add: &str, remove: &str| {
+            code(core.phone_assign(
+                &http,
+                random_id(),
+                vec![synced_code.clone(), add.to_string()],
+                vec![remove.to_string()],
+            ))
+        };
+
+        for (local, expected) in [
+            (&unsent, CREDENTIAL_NOT_SYNCED_ERR),
+            (&unsettled, CREDENTIAL_NOT_SYNCED_ERR),
+            (&legacy, CREDENTIAL_NOT_SYNCED_ERR),
+            (&deleted, "not_found"),
+            (&random_id(), "not_found"),
+            (&"not-an-id".to_string(), "not_found"),
+        ] {
+            assert_eq!(assign(local, &synced_code), expected, "{local}");
+            assert_eq!(assign(&synced_code, local), expected, "{local}");
+        }
+        assert!(matches!(
+            stored(core, &unsettled).unwrap().create_state(),
+            CreateState::SentUnknown { .. }
+        ));
+        assert!(http.sent().is_empty());
+    }
+
+    #[test]
+    fn a_phone_missing_from_the_list_or_an_unreadable_sync_answer_sends_no_patch() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let a = &codes.own[0];
+        let listed = phone(None);
+        let http = codes.server(&listed, json!({}));
+
+        assert_eq!(
+            code(
+                codes
+                    .account
+                    .core
+                    .phone_assign(&http, random_id(), vec![], vec![codes.local(a)])
+            ),
+            "not_found"
+        );
+        assert_eq!(sent_lines(&http), [format!("GET {PHONES_ROUTE}")]);
+
+        for unreadable in [
+            json!({ "folders": [], "withheld_ids": [] }),
+            json!({ "credentials": [{ "label": "No id" }] }),
+            json!([]),
+        ] {
+            let http = codes.server(&listed, unreadable);
+            assert_eq!(
+                code(codes.assign(&http, &listed, &[], &[a])),
+                "request_failed"
+            );
+            assert!(patched_csv(&codes.account, &http).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_sync_answer_read_for_an_all_codes_phone_leaves_the_vault_as_it_was() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let a = &codes.own[0];
+        let before = with_vault(&codes.account.core, |v| v.data().clone());
+        let status = codes.account.core.link_status().unwrap();
+        let mut pull = pull_body(vec![
+            server_credential(a, "Renamed on the website"),
+            server_credential(&random_id(), "Website only"),
+        ]);
+        pull["org_access"] = json!(sync::ORG_ACCESS_REVOKED);
+        let all = phone(None);
+        let http = codes.server(&all, pull);
+
+        codes.assign(&http, &all, &[], &[a]).unwrap();
+
+        assert_eq!(patched_csv(&codes.account, &http).len(), 1);
+        assert_eq!(
+            with_vault(&codes.account.core, |v| v.data().clone()),
+            before
+        );
+        assert_eq!(codes.account.core.link_status().unwrap(), status);
+    }
+
+    #[test]
+    fn a_relock_or_link_change_during_an_assignment_stops_it_before_the_patch() {
+        let changes: [fn(&Core, &str, &str); 3] = [
+            |core, password, _| relock(core, password),
+            |core, _, _| start_link(core, &random_id()),
+            |core, _, user_id| {
+                seed_pending_link(
+                    core,
+                    PendingLink {
+                        expected_user_id: Some(user_id.to_string()),
+                        user_id: Some(user_id.to_string()),
+                        ..approved_pending_link(&random_id())
+                    },
+                );
+                core.link_finalize(&unreachable()).unwrap();
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let codes = phone_codes(ClientKind::Desktop);
+            let a = &codes.own[0];
+            let all = phone(None);
+            let wire = codes.account.wire.clone();
+            let core = Arc::clone(&codes.account.core);
+            let password = codes.account.password.clone();
+            let user_id = codes.account.user_id.clone();
+            let phones = json!([all]);
+            let http = FakeHttp::answering(move |req| {
+                if path_of(req) == PHONES_ROUTE {
+                    return Ok(wire.sealed(req, 200, &phones));
+                }
+                change(&core, &password, &user_id);
+                Ok(wire.sealed(req, 200, &pull_body(vec![])))
+            });
+
+            assert_eq!(
+                code(codes.assign(&http, &all, &[], &[a])),
+                SKIPPED_ERR,
+                "change {index}"
+            );
+            assert!(
+                patched_csv(&codes.account, &http).is_empty(),
+                "change {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_assignment_prepared_before_a_link_change_sends_nothing() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let core = &codes.account.core;
+        let all = phone(None);
+        let http = codes.server(&all, pull_body(vec![]));
+        let mut assignment = core
+            .assignment(&http, &[], &[codes.local(&codes.own[0])])
+            .unwrap();
+        core.lock_state().unwrap().bump_link_epoch();
+
+        let phone_id = parse_id(all["id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            code(core.send_assignment(&mut assignment, phone_id)),
+            SKIPPED_ERR
+        );
+        assert!(http.sent().is_empty());
+    }
+
+    #[test]
+    fn a_token_refreshed_during_an_assignment_is_used_for_the_rest_of_it() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let [a, b] = [&codes.own[0], &codes.own[1]];
+        let wire = codes.account.wire.clone();
+        let old = codes.account.token.clone();
+        let fresh = random_id();
+        let answer_fresh = fresh.clone();
+        let all = phone(None);
+        let phones = json!([all]);
+        let pull = pull_body(vec![
+            server_credential(a, "Own"),
+            server_credential(b, "Own"),
+        ]);
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == ClientKind::Desktop.link_refresh_route() {
+                return Ok(wire.sealed(req, 200, &json!({ "access_token": answer_fresh })));
+            }
+            if req.header("Authorization") == Some(format!("Bearer {old}").as_str()) {
+                return Ok(plain(401, "{}"));
+            }
+            if path == PHONES_ROUTE {
+                return Ok(wire.sealed(req, 200, &phones));
+            }
+            if path == ClientKind::Desktop.sync_route() {
+                return Ok(wire.sealed(req, 200, &pull));
+            }
+            Ok(wire.sealed(req, 200, &json!({})))
+        });
+
+        codes.assign(&http, &all, &[], &[b]).unwrap();
+
+        assert_eq!(
+            sent_lines(&http),
+            [
+                format!("GET {PHONES_ROUTE}"),
+                format!("POST {}", ClientKind::Desktop.link_refresh_route()),
+                format!("GET {PHONES_ROUTE}"),
+                format!("GET {}", ClientKind::Desktop.sync_route()),
+                format!(
+                    "PATCH {PHONES_ROUTE}/{}/credential",
+                    all["id"].as_str().unwrap()
+                ),
+            ]
+        );
+        assert_eq!(patched_csv(&codes.account, &http), [json!(a)]);
+        assert_eq!(access_token(&codes.account.core), fresh);
+    }
+
+    #[test]
+    fn an_unlink_answered_to_an_assignment_unlinks_like_any_account_call() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let a = &codes.own[0];
+        let all = phone(None);
+        let unlinked = FakeHttp::answering(|_| Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#)));
+
+        assert_eq!(
+            code(codes.assign(&unlinked, &all, &[], &[a])),
+            "desktop_unlinked"
+        );
+        assert!(codes
+            .account
+            .core
+            .take_account_unlinked()
+            .unwrap()
+            .is_some());
+        assert_eq!(sent_lines(&unlinked), [format!("GET {PHONES_ROUTE}")]);
+        let unsent = add_local(&codes.account.core, "Local");
+        assert_eq!(
+            code(
+                codes
+                    .account
+                    .core
+                    .phone_assign(&unlinked, random_id(), vec![unsent], vec![])
+            ),
+            "not_linked"
+        );
+        assert_eq!(unlinked.sent().len(), 1);
+    }
+
     fn listed_without_this_device(core: &Core) {
         let mut state = core.lock_state().unwrap();
         state.own_device_row = Some(OwnDeviceRow {
@@ -4580,13 +5157,13 @@ mod tests {
         );
 
         account.core.devices_list(&http).unwrap();
-        let call = account.core.revoke_call(&http, other).unwrap();
+        let mut call = account.core.revoke_call(&http, other).unwrap();
         account.core.lock_state().unwrap().bump_link_epoch();
         assert_eq!(
             code(
                 account
                     .core
-                    .send_authed(call, "DELETE", &revoke_path, None, |_, _| {})
+                    .send_authed(&mut call, "DELETE", &revoke_path, None, |_, _| {})
             ),
             SKIPPED_ERR
         );
@@ -4855,7 +5432,19 @@ mod tests {
             LINK_IN_PROGRESS_ERR
         );
         assert_eq!(
-            code(account.core.phone_set_credentials(&http, phone, None)),
+            code(
+                account
+                    .core
+                    .phone_set_credentials(&http, phone.clone(), None)
+            ),
+            LINK_IN_PROGRESS_ERR
+        );
+        assert_eq!(
+            code(
+                account
+                    .core
+                    .phone_assign(&http, phone, Vec::new(), Vec::new())
+            ),
             LINK_IN_PROGRESS_ERR
         );
         assert!(!account.core.heartbeat_tick(&http));
@@ -6876,15 +7465,17 @@ mod tests {
         Sync,
         Account,
         Phones,
+        PhoneAssign,
         Devices,
         DeviceRevoke,
     }
 
     impl AccountCall {
-        const ALL: [AccountCall; 5] = [
+        const ALL: [AccountCall; 6] = [
             AccountCall::Sync,
             AccountCall::Account,
             AccountCall::Phones,
+            AccountCall::PhoneAssign,
             AccountCall::Devices,
             AccountCall::DeviceRevoke,
         ];
@@ -6894,6 +7485,9 @@ mod tests {
                 AccountCall::Sync => core.sync_now(http, true).map(drop),
                 AccountCall::Account => core.account_info(http).map(drop),
                 AccountCall::Phones => core.phones_list(http).map(drop),
+                AccountCall::PhoneAssign => core
+                    .phone_assign(http, random_id(), Vec::new(), Vec::new())
+                    .map(drop),
                 AccountCall::Devices => core.devices_list(http).map(drop),
                 AccountCall::DeviceRevoke => {
                     listed_without_this_device(core);
