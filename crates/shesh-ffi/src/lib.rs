@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use shesh_core::dto::{
     AccountUnlinkedDto, AutolockDto, CodeDto, ConfigDto, CredentialInput, CredentialPatch, DataDto,
-    ExportDto, ImportItemDto, ImportResultDto, LinkDisconnectedDto, LinkPollDto, LinkStartDto,
-    LinkStatusDto, OtpauthFieldsDto, PendingLinkDto, PolicyStatusDto, StatusDto, SyncReport,
+    ExportDto, ImportItemDto, ImportParseDto, ImportResultDto, LinkDisconnectedDto, LinkPollDto,
+    LinkStartDto, LinkStatusDto, OtpauthFieldsDto, PendingLinkDto, PolicyStatusDto, StatusDto,
+    SyncReport,
 };
 use shesh_core::install::InstallState;
 use shesh_core::{CoreError, HostConfig, Http, Reauth};
@@ -133,7 +134,7 @@ impl Core {
         self.0.autolock_tick()
     }
 
-    pub fn import_parse_text(&self, text: String) -> Result<Vec<ImportItemDto>, CoreError> {
+    pub fn import_parse_text(&self, text: String) -> Result<ImportParseDto, CoreError> {
         self.0.import_parse_text(text)
     }
 
@@ -145,7 +146,7 @@ impl Core {
         &self,
         bytes: Vec<u8>,
         file_name: String,
-    ) -> Result<Vec<ImportItemDto>, CoreError> {
+    ) -> Result<ImportParseDto, CoreError> {
         self.0.import_parse_bytes(bytes, file_name)
     }
 
@@ -153,7 +154,7 @@ impl Core {
         &self,
         bytes: Vec<u8>,
         password: String,
-    ) -> Result<Vec<ImportItemDto>, CoreError> {
+    ) -> Result<ImportParseDto, CoreError> {
         self.0.import_parse_encrypted(bytes, password)
     }
 

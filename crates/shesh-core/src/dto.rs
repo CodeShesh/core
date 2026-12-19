@@ -154,6 +154,22 @@ impl From<crate::portable::ImportItem> for ImportItemDto {
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportParseDto {
+    pub items: Vec<ImportItemDto>,
+    pub skipped: u32,
+}
+
+impl From<crate::portable::ParsedImport> for ImportParseDto {
+    fn from(parsed: crate::portable::ParsedImport) -> Self {
+        ImportParseDto {
+            items: parsed.items.into_iter().map(Into::into).collect(),
+            skipped: parsed.skipped,
+        }
+    }
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportResultDto {
     pub imported: u32,
     pub skipped: u32,

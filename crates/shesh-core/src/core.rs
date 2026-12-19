@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 use crate::api::{join, normalize_server, ApiClient, DEFAULT_SERVER_URL};
 use crate::dto::{
     AccountUnlinkedDto, AutolockDto, CodeDto, CollectionDto, ConfigDto, CredentialDto,
-    CredentialInput, CredentialPatch, DataDto, ExportDto, FolderDto, ImportItemDto,
+    CredentialInput, CredentialPatch, DataDto, ExportDto, FolderDto, ImportItemDto, ImportParseDto,
     ImportResultDto, OtpauthFieldsDto, PolicyStatusDto, StatusDto,
 };
 
@@ -179,11 +179,8 @@ fn autolock_dto(vault: &Vault) -> AutolockDto {
     }
 }
 
-fn import_parse_payloads(payloads: &[String]) -> Vec<ImportItemDto> {
-    crate::portable::parse_import(&payloads.join("\n"))
-        .into_iter()
-        .map(Into::into)
-        .collect()
+fn import_parse_payloads(payloads: &[String]) -> ImportParseDto {
+    crate::portable::parse_import(&payloads.join("\n")).into()
 }
 
 fn is_image_name(file_name: &str) -> bool {
@@ -779,16 +776,15 @@ impl Core {
         true
     }
 
-    pub fn import_parse_text(&self, text: String) -> Result<Vec<ImportItemDto>, CoreError> {
-        Ok(crate::portable::parse_import(&text)
-            .into_iter()
-            .map(Into::into)
-            .collect())
+    pub fn import_parse_text(&self, text: String) -> Result<ImportParseDto, CoreError> {
+        Ok(crate::portable::parse_import(&text).into())
     }
 
     pub fn otpauth_link_fields(&self, text: String) -> Result<Option<OtpauthFieldsDto>, CoreError> {
-        let Some(link) = crate::portable::read_otpauth_uri(text.trim()) else {
-            return Ok(None);
+        let link = match crate::portable::read_otpauth_uri(text.trim()) {
+            Ok(link) => link,
+            Err(crate::portable::LinkError::OtherType) => return Err("unsupported_otp_type".into()),
+            Err(crate::portable::LinkError::Unreadable) => return Ok(None),
         };
         let algorithm = link.algorithm.map_or_else(
             || crate::portable::DEFAULT_ALGORITHM.to_string(),
@@ -823,7 +819,7 @@ impl Core {
         &self,
         bytes: Vec<u8>,
         file_name: String,
-    ) -> Result<Vec<ImportItemDto>, CoreError> {
+    ) -> Result<ImportParseDto, CoreError> {
         if is_image_name(&file_name) {
             let payloads = crate::qr::decode_qr_from_bytes(&bytes)
                 .map_err(|_| CoreError::new("qr_decode_failed"))?;
@@ -834,23 +830,18 @@ impl Core {
         if crate::portable::is_aegis_encrypted(&content) {
             return Err("import_password_required".into());
         }
-        Ok(crate::portable::parse_import(&content)
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(crate::portable::parse_import(&content).into())
     }
 
     pub fn import_parse_encrypted(
         &self,
         bytes: Vec<u8>,
         password: String,
-    ) -> Result<Vec<ImportItemDto>, CoreError> {
+    ) -> Result<ImportParseDto, CoreError> {
         let content = text_of(bytes)?;
         Ok(crate::portable::parse_aegis_encrypted(&content, &password)
             .map_err(|e| CoreError::new(e.code()))?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+            .into())
     }
 
     pub fn vault_import(
@@ -1211,7 +1202,7 @@ mod import_export_tests {
 
             let res = import(
                 &mut dst,
-                to_dtos(portable::parse_import(&content)),
+                to_dtos(portable::parse_import(&content).items),
                 None,
                 None,
             );
@@ -1221,7 +1212,7 @@ mod import_export_tests {
 
             let again = import(
                 &mut dst,
-                to_dtos(portable::parse_import(&content)),
+                to_dtos(portable::parse_import(&content).items),
                 None,
                 None,
             );
@@ -1244,7 +1235,7 @@ mod import_export_tests {
         );
         let res = import(
             &mut vault,
-            to_dtos(portable::parse_import(&site_json)),
+            to_dtos(portable::parse_import(&site_json).items),
             None,
             None,
         );
@@ -1273,7 +1264,7 @@ mod import_export_tests {
         );
         let res = import(
             &mut vault,
-            to_dtos(portable::parse_import(&ente)),
+            to_dtos(portable::parse_import(&ente).items),
             None,
             None,
         );
@@ -1442,7 +1433,7 @@ mod import_export_tests {
             let (_dst_dir, mut dst) = tmp_vault();
             let res = import(
                 &mut dst,
-                to_dtos(portable::parse_import(&content)),
+                to_dtos(portable::parse_import(&content).items),
                 None,
                 None,
             );
@@ -2124,7 +2115,7 @@ mod tests {
         let items = core
             .import_parse_encrypted(sealed.content.clone(), export_password)
             .unwrap();
-        assert_eq!(items[0].secret_base32, secret);
+        assert!(items.items[0].secret_base32 == secret);
         assert_eq!(
             code(core.import_parse_bytes(sealed.content, "backup.json".into())),
             "import_password_required"
@@ -2155,7 +2146,7 @@ mod tests {
         let from_text = core
             .import_parse_bytes(uri.clone().into_bytes(), "codes.txt".into())
             .unwrap();
-        assert_eq!(from_text.len(), 1);
+        assert_eq!(from_text.items.len(), 1);
         assert_eq!(
             code(core.import_parse_bytes(vec![0xff, 0xfe], "codes.txt".into())),
             "io_error"
@@ -2167,12 +2158,51 @@ mod tests {
 
         let png = crate::qr::tests::qr_png_bytes(&uri);
         let from_image = core.import_parse_bytes(png, "shot.png".into()).unwrap();
-        assert_eq!(from_image, from_text);
-        assert_eq!(core.import_parse_text(uri).unwrap(), from_text);
+        assert!(from_image == from_text);
+        assert!(core.import_parse_text(uri).unwrap() == from_text);
 
-        let result = core.vault_import(from_image, true).unwrap();
+        let result = core.vault_import(from_image.items, true).unwrap();
         assert_eq!(result.imported, 1);
         assert_eq!(labels(&core), ["Acme"]);
+    }
+
+    #[test]
+    fn a_hotp_or_steam_link_pasted_or_scanned_is_counted_and_never_read_as_a_code() {
+        let (_dir, core, _password) = unlocked_core();
+        let cases = [
+            (
+                "hotp with label",
+                format!(
+                    "otpauth://hotp/Acme:me@example.com?secret={}&issuer=Acme&counter=0",
+                    secret()
+                ),
+            ),
+            (
+                "hotp without label",
+                format!("otpauth://hotp?secret={}&counter=1", secret()),
+            ),
+            ("steam scheme", format!("steam://{}", secret())),
+            (
+                "totp with steam encoder",
+                format!(
+                    "otpauth://totp/Steam:me?secret={}&issuer=Steam&encoder=steam",
+                    secret()
+                ),
+            ),
+        ];
+        for (kind, link) in cases {
+            let pasted = core.import_parse_text(link.clone()).unwrap();
+            assert_eq!((pasted.items.len(), pasted.skipped), (0, 1), "{kind}");
+            let png = crate::qr::tests::qr_png_bytes(&link);
+            let scanned = core.import_parse_bytes(png, "shot.png".into()).unwrap();
+            assert_eq!((scanned.items.len(), scanned.skipped), (0, 1), "{kind}");
+            let refusal = core.otpauth_link_fields(link).err();
+            assert_eq!(
+                refusal.as_ref().map(CoreError::code),
+                Some("unsupported_otp_type"),
+                "{kind}"
+            );
+        }
     }
 
     #[test]
