@@ -586,13 +586,7 @@ fn credential_server_ids(v: &Vault, local_ids: &[String]) -> Result<Vec<String>,
     local_ids
         .iter()
         .map(|id| {
-            let id = parse_id(id)?;
-            let credential = v
-                .data()
-                .credentials
-                .iter()
-                .find(|c| c.id == id && !c.deleted)
-                .ok_or("not_found")?;
+            let credential = v.get_credential(parse_id(id)?).ok_or("not_found")?;
             credential
                 .server_id
                 .clone()
@@ -2392,15 +2386,16 @@ impl Core {
         let call = &mut assignment.call;
         let phones = self.send_authed(call, "GET", PHONES_ROUTE, None, |_, _| {})?;
         let (phone, assigned) = listed_phone(&phones, phone_id)?;
-        let base = match assigned {
-            Some(csv) => csv_credential_ids(&csv),
+        let (base, add) = match assigned {
+            Some(csv) => (csv_credential_ids(&csv), assignment.add.clone()),
+            None if assignment.remove.is_empty() => return Ok(phone.to_string()),
             None => {
                 let sync_route = self.host.client.sync_route();
                 let pull = self.send_authed(call, "GET", sync_route, None, |_, _| {})?;
-                account_credential_ids(&pull)?
+                (account_credential_ids(&pull)?, Vec::new())
             }
         };
-        let next = assigned_after(&base, assignment.add.clone(), &assignment.remove);
+        let next = assigned_after(&base, add, &assignment.remove);
         if next == base {
             return Ok(phone.to_string());
         }
@@ -4645,7 +4640,7 @@ mod tests {
     }
 
     #[test]
-    fn an_assignment_that_changes_nothing_sends_no_patch_and_returns_the_phone() {
+    fn an_assignment_that_changes_nothing_reads_only_the_phone_list_and_returns_the_phone() {
         let codes = phone_codes(ClientKind::Desktop);
         let [a, b, c] = [&codes.own[0], &codes.own[1], &codes.own[2]];
         let pull = pull_body(
@@ -4670,8 +4665,28 @@ mod tests {
             let answer = codes.assign(&http, assigned, &[add], &remove).unwrap();
 
             assert_eq!(&answer, assigned);
-            assert!(patched_csv(&codes.account, &http).is_empty());
+            assert_eq!(sent_lines(&http), [format!("GET {PHONES_ROUTE}")]);
         }
+    }
+
+    #[test]
+    fn an_all_codes_phone_ignores_codes_the_server_no_longer_lists() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let [a, b, gone] = [&codes.own[0], &codes.own[1], &codes.own[2]];
+        let pull = pull_body(vec![
+            server_credential(a, "Own"),
+            server_credential(b, "Own"),
+        ]);
+        let all = phone(None);
+
+        let http = codes.server(&all, pull.clone());
+        let answer = codes.assign(&http, &all, &[gone], &[gone]).unwrap();
+        assert_eq!(answer, all);
+        assert!(patched_csv(&codes.account, &http).is_empty());
+
+        let http = codes.server(&all, pull);
+        codes.assign(&http, &all, &[gone], &[b]).unwrap();
+        assert_eq!(patched_csv(&codes.account, &http), [json!(a.to_string())]);
     }
 
     #[test]
@@ -4783,10 +4798,12 @@ mod tests {
 
     #[test]
     fn a_relock_or_link_change_during_an_assignment_stops_it_before_the_patch() {
-        let changes: [fn(&Core, &str, &str); 3] = [
-            |core, password, _| relock(core, password),
-            |core, _, _| start_link(core, &random_id()),
-            |core, _, user_id| {
+        type LinkChange = fn(&Core, &str, &str);
+        let changes: [Option<LinkChange>; 4] = [
+            None,
+            Some(|core, password, _| relock(core, password)),
+            Some(|core, _, _| start_link(core, &random_id())),
+            Some(|core, _, user_id| {
                 seed_pending_link(
                     core,
                     PendingLink {
@@ -4796,11 +4813,18 @@ mod tests {
                     },
                 );
                 core.link_finalize(&unreachable()).unwrap();
-            },
+            }),
         ];
         for (index, change) in changes.into_iter().enumerate() {
             let codes = phone_codes(ClientKind::Desktop);
             let a = &codes.own[0];
+            let pull = pull_body(
+                codes
+                    .own
+                    .iter()
+                    .map(|id| server_credential(id, "Own"))
+                    .collect(),
+            );
             let all = phone(None);
             let wire = codes.account.wire.clone();
             let core = Arc::clone(&codes.account.core);
@@ -4811,19 +4835,25 @@ mod tests {
                 if path_of(req) == PHONES_ROUTE {
                     return Ok(wire.sealed(req, 200, &phones));
                 }
-                change(&core, &password, &user_id);
-                Ok(wire.sealed(req, 200, &pull_body(vec![])))
+                if path_of(req) != wire.kind.sync_route() {
+                    return Ok(wire.sealed(req, 200, &json!({})));
+                }
+                if let Some(change) = change {
+                    change(&core, &password, &user_id);
+                }
+                Ok(wire.sealed(req, 200, &pull))
             });
 
-            assert_eq!(
-                code(codes.assign(&http, &all, &[], &[a])),
-                SKIPPED_ERR,
-                "change {index}"
-            );
-            assert!(
-                patched_csv(&codes.account, &http).is_empty(),
-                "change {index}"
-            );
+            let answer = codes.assign(&http, &all, &[], &[a]);
+
+            let patches = patched_csv(&codes.account, &http);
+            if change.is_none() {
+                assert!(answer.is_ok());
+                assert_eq!(patches.len(), 1);
+            } else {
+                assert_eq!(code(answer), SKIPPED_ERR, "change {index}");
+                assert!(patches.is_empty(), "change {index}");
+            }
         }
     }
 
