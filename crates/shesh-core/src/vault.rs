@@ -1840,7 +1840,7 @@ mod tests {
         let mut v = Vault::create(&path, &password).unwrap();
         let home = v.add_folder("Home");
         let work = v.add_folder("Work");
-        let cid = v.add_credential(sample_credential("Mail", "JBSWY3DPEHPK3PXP"));
+        let cid = v.add_credential(sample_credential("Mail", &random_secret()));
         v.update_credential(cid, |c| c.folder_ids = vec![home, work])
             .unwrap();
         let cred = v.data.credentials.iter_mut().find(|c| c.id == cid).unwrap();

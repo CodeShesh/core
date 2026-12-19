@@ -20,7 +20,9 @@ use crate::error::{map_vault_err, CoreError};
 use crate::http::{Http, HttpError, HttpHeader, HttpRequest, HttpResponse};
 use crate::policy::StoredClientPolicy;
 use crate::sync::{self, CredentialPush, FolderPush, NetGate, NetHealth, SyncPullResponse};
-use crate::vault::{reached_disk, Credential, CredentialRoom, PendingEdits, PendingLink, Vault};
+use crate::vault::{
+    reached_disk, CreateState, Credential, CredentialRoom, PendingEdits, PendingLink, Vault,
+};
 
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
@@ -616,8 +618,10 @@ fn disconnect_code(c: &Credential, shown: bool) -> DisconnectCodeDto {
 
 fn disconnect_preview_of(v: &Vault) -> Result<DisconnectPreviewDto, CoreError> {
     sync::link_identity(v.data()).ok_or("not_linked")?;
-    let org_usable = v.org_material_usable(now_unix() as i64);
-    let code = |c: &Credential| disconnect_code(c, org_usable || !c.is_shared);
+    let now = now_unix() as i64;
+    let codes_locked = v.codes_locked(now);
+    let org_usable = v.org_material_usable(now);
+    let code = |c: &Credential| disconnect_code(c, !codes_locked && (org_usable || !c.is_shared));
     let (kept, deleted): (Vec<&Credential>, Vec<&Credential>) = v
         .list_credentials()
         .into_iter()
@@ -630,8 +634,14 @@ fn disconnect_preview_of(v: &Vault) -> Result<DisconnectPreviewDto, CoreError> {
         .into_iter()
         .filter(|push| !matches!(push, FolderPush::PurgeTombstone(_)))
         .count();
+    let unsettled_deletions = v
+        .data()
+        .credentials
+        .iter()
+        .filter(|c| c.deleted && matches!(c.create_state(), CreateState::SentUnknown { .. }))
+        .count();
     Ok(DisconnectPreviewDto {
-        pending_changes: (unsent_codes + unsent_folders) as u32,
+        pending_changes: (unsent_codes + unsent_folders + unsettled_deletions) as u32,
         deleted_count: deleted.len() as u32,
         kept_count: kept.len() as u32,
         deleted: deleted.into_iter().map(code).collect(),
@@ -2335,7 +2345,7 @@ mod tests {
         NONCE_HEADER, SEALED_V1, TRANSPORT_HEADER,
     };
     use crate::vault::OrgCollection;
-    use crate::vault::{save_faults, CreateState, SaveStep, SavedFile};
+    use crate::vault::{save_faults, SaveStep, SavedFile};
 
     const SERVER: &str = "https://shesh.example.test";
 
@@ -8154,6 +8164,47 @@ mod tests {
         );
         let unlinked = unlocked(ClientKind::Desktop).1;
         assert_eq!(code(unlinked.disconnect_preview()), "not_linked");
+    }
+
+    #[test]
+    fn deleting_a_code_whose_upload_is_unsettled_counts_as_a_pending_change() {
+        let account = linked(ClientKind::Desktop);
+        let id = account
+            .core
+            .edit(|v| Ok((v.add_credential(sent_unknown("Pending")), true)))
+            .unwrap();
+        let before = account.core.disconnect_preview().unwrap().pending_changes;
+
+        account.core.credential_delete(id.to_string()).unwrap();
+
+        let preview = account.core.disconnect_preview().unwrap();
+        assert_eq!(preview.pending_changes, before);
+        assert!(preview.pending_changes > 0);
+    }
+
+    #[test]
+    fn the_disconnect_preview_hides_names_while_codes_are_locked() {
+        let account = linked(ClientKind::Desktop);
+        add_synced(&account.core, "Synced", &random_id(), false);
+        add_local(&account.core, "Local");
+        account
+            .core
+            .edit(|v| {
+                v.set_server_denied(true);
+                Ok(((), true))
+            })
+            .unwrap();
+
+        let preview = account.core.disconnect_preview().unwrap();
+
+        assert_eq!(listed(&preview.deleted), [""]);
+        assert_eq!(listed(&preview.kept), [""]);
+        assert!(preview
+            .deleted
+            .iter()
+            .chain(&preview.kept)
+            .all(|c| c.account.is_none()));
+        assert_eq!((preview.deleted_count, preview.kept_count), (1, 1));
     }
 
     #[test]
