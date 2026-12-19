@@ -30,8 +30,6 @@ pub struct PolicyEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Policies {
     #[serde(default)]
-    pub require_account_link: bool,
-    #[serde(default)]
     pub require_server_check: bool,
     #[serde(default)]
     pub offline_grace_hours: Option<u32>,
@@ -71,7 +69,6 @@ pub struct StoredClientPolicy {
 
 pub fn most_restrictive() -> Policies {
     Policies {
-        require_account_link: true,
         require_server_check: true,
         offline_grace_hours: Some(1),
         require_passcode: true,
@@ -357,12 +354,6 @@ pub fn valid_payload(stored: Option<&StoredClientPolicy>) -> Option<&PolicyPaylo
 pub fn forbids_export(stored: Option<&StoredClientPolicy>) -> bool {
     effective_policies(stored)
         .map(|p| p.forbid_export)
-        .unwrap_or(false)
-}
-
-pub fn requires_account_link(stored: Option<&StoredClientPolicy>) -> bool {
-    effective_policies(stored)
-        .map(|p| p.require_account_link)
         .unwrap_or(false)
 }
 
@@ -765,7 +756,6 @@ mod tests {
                 assert_eq!(p.policy_version, 7);
                 assert_eq!(p.subject_user_id, ACCOUNT);
                 assert!(p.policies.forbid_export);
-                assert!(p.policies.require_account_link);
                 assert!(p.policies.require_passcode);
                 assert_eq!(p.policies.max_autolock_minutes, Some(15));
                 assert_eq!(p.policies.min_app_version.as_deref(), Some("0.1.28"));
@@ -1127,7 +1117,7 @@ mod tests {
         let effective = effective_policies(next.as_ref()).unwrap();
         assert_eq!(effective, most_restrictive());
         assert!(effective.forbid_export);
-        assert!(effective.require_account_link);
+        assert!(effective.require_passcode);
         assert_eq!(effective.max_autolock_minutes, Some(1));
         assert!(effective.min_app_version.is_none());
         assert!(!update_required(next.as_ref(), "0.0.1"));
@@ -1304,7 +1294,7 @@ mod tests {
     fn an_unmanaged_install_enforces_nothing() {
         assert!(effective_policies(None).is_none());
         assert!(!forbids_export(None));
-        assert!(!requires_account_link(None));
+        assert!(!requires_server_check(None));
         assert!(autolock_ceiling(None).is_none());
         assert!(version_floor(None).is_none());
         assert!(!update_required(None, "0.0.1"));
@@ -1326,7 +1316,6 @@ mod tests {
             ACME,
             7,
             Policies {
-                require_account_link: true,
                 require_server_check: true,
                 offline_grace_hours: Some(72),
                 require_passcode: true,
@@ -1336,7 +1325,6 @@ mod tests {
             },
         );
         assert!(forbids_export(Some(&stored)));
-        assert!(requires_account_link(Some(&stored)));
         assert!(requires_server_check(Some(&stored)));
         assert_eq!(offline_grace_hours(Some(&stored)), Some(72));
         assert_eq!(autolock_ceiling(Some(&stored)), Some(15));
@@ -1524,18 +1512,16 @@ mod tests {
     }
 
     #[test]
-    fn the_old_and_new_switch_names_are_read_independently() {
+    fn a_policy_that_still_carries_the_retired_link_switch_parses() {
         let parsed: Policies = serde_json::from_str(
             r#"{"require_account_link":true,"require_server_check":true,"offline_grace_hours":48}"#,
         )
         .expect("policies parse");
-        assert!(parsed.require_account_link);
         assert!(parsed.require_server_check);
         assert_eq!(parsed.offline_grace_hours, Some(48));
 
         let old: Policies =
             serde_json::from_str(r#"{"require_account_link":true}"#).expect("policies parse");
-        assert!(old.require_account_link);
         assert!(!old.require_server_check);
         assert_eq!(old.offline_grace_hours, None);
     }

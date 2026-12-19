@@ -207,7 +207,11 @@ mod tests {
                         "issued_at": 100,
                         "expires_at": 200,
                         "key_id": "k1",
-                        "policies": {}
+                        "policies": {
+                            "require_account_link": true,
+                            "require_server_check": true,
+                            "offline_grace_hours": 48
+                        }
                     },
                     "envelope": "{}",
                     "accepted_at": 100,
@@ -298,6 +302,12 @@ mod tests {
         data.credentials.iter().find(|c| c.label == label)
     }
 
+    fn keeps_the_active_restrictions(data: &VaultData) {
+        let stored = data.meta.client_policy.as_ref();
+        assert!(crate::policy::requires_server_check(stored));
+        assert_eq!(crate::policy::offline_grace_hours(stored), Some(48));
+    }
+
     fn map() -> LegacyIdMap {
         LegacyIdMap {
             codes: HashMap::from([
@@ -330,6 +340,7 @@ mod tests {
             (policy.org_id.as_str(), policy.subject_user_id.as_str()),
             ("7", "42")
         );
+        keeps_the_active_restrictions(&data);
         assert!(holds_integer_ids(&data));
     }
 
@@ -342,6 +353,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap();
 
         assert_eq!(reopened, data);
+        keeps_the_active_restrictions(&reopened);
     }
 
     #[test]

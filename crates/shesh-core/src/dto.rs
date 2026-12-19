@@ -218,7 +218,6 @@ pub struct PolicyStatusDto {
     pub org_name: String,
     pub policy_version: i64,
     pub fail_closed: bool,
-    pub require_account_link: bool,
     pub require_passcode: bool,
     pub forbid_export: bool,
     pub max_autolock_minutes: Option<i64>,
