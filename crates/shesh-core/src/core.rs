@@ -716,10 +716,6 @@ impl Core {
             org_name: payload.map(|p| p.org_name.clone()).unwrap_or_default(),
             policy_version: payload.map(|p| p.policy_version).unwrap_or(0),
             fail_closed: stored.map(|s| s.fail_closed).unwrap_or(false),
-            require_account_link: policies
-                .as_ref()
-                .map(|p| p.require_account_link)
-                .unwrap_or(false),
             require_passcode: policies
                 .as_ref()
                 .map(|p| p.require_passcode)

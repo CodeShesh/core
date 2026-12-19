@@ -1889,7 +1889,6 @@ mod tests {
                 expires_at: 1_770_604_800,
                 key_id: "0123456789abcdef".into(),
                 policies: Policies {
-                    require_account_link: true,
                     require_passcode: true,
                     forbid_export,
                     max_autolock_minutes: max_autolock,
@@ -1917,7 +1916,7 @@ mod tests {
         let v = Vault::unlock(&path, &password).unwrap();
         let policy = v.effective_policies().unwrap();
         assert!(policy.forbid_export);
-        assert!(policy.require_account_link);
+        assert!(policy.require_passcode);
         assert_eq!(policy.max_autolock_minutes, Some(15));
         assert_eq!(
             v.linked_user_id(),

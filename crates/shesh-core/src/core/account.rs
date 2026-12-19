@@ -1452,9 +1452,6 @@ impl Core {
         let (op, server, token, tp, saved) = {
             let mut state = self.lock_state()?;
             let v = state.vault.as_ref().ok_or("locked")?;
-            if crate::policy::requires_account_link(v.client_policy()) {
-                return Err("account_link_required_by_org".into());
-            }
             let current = disconnect_preview_of(v)?;
             if !current.still_describes(accepted) {
                 return Ok(DisconnectOutcome::DisconnectChanged { preview: current });
@@ -3029,7 +3026,7 @@ mod tests {
     }
 
     #[test]
-    fn an_organization_that_requires_the_link_refuses_the_disconnect() {
+    fn a_fail_closed_organization_policy_does_not_stop_the_disconnect() {
         let account = linked(ClientKind::Desktop);
         account
             .core
@@ -3041,14 +3038,15 @@ mod tests {
                 Ok(((), true))
             })
             .unwrap();
-        let http = FakeHttp::answering(|_| Ok(plain(200, "")));
+        let mut pull = pull_body(Vec::new());
+        pull["org_access"] = json!("active");
+        let http = account_server(&account, pull);
 
-        assert_eq!(
-            code(disconnect_now(&account.core, &http)),
-            "account_link_required_by_org"
-        );
-        assert!(account.core.link_status().unwrap().linked);
-        assert!(http.sent().iter().all(|req| req.method == "GET"));
+        let outcome = disconnect_now(&account.core, &http).unwrap();
+
+        assert_eq!(outcome, disconnected(false));
+        assert!(!account.core.link_status().unwrap().linked);
+        assert!(revoked(&http));
     }
 
     #[test]
@@ -8975,10 +8973,12 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_the_sync_brings_that_requires_the_link_refuses_the_disconnect() {
+    fn a_policy_the_sync_brings_that_still_carries_require_account_link_does_not_stop_the_disconnect(
+    ) {
         let account = linked(ClientKind::Desktop);
         let server = OrgServer::new(true);
         add_synced(&account.core, "Own", &server.own_id, false);
+        add_synced(&account.core, "Shared", &server.shared_id, true);
         let preview = account.core.disconnect_preview().unwrap();
         let mut pull = server.granting(&account);
         pull["policy"] = server.policy_for(
@@ -8988,13 +8988,19 @@ mod tests {
         );
         let http = account_server(&account, pull);
 
-        assert_eq!(
-            code(account.core.disconnect(&http, preview)),
-            "account_link_required_by_org"
-        );
-        assert!(account.core.link_status().unwrap().linked);
-        assert!(labels(&account.core).contains(&"Own".to_string()));
-        assert!(!revoked(&http));
+        let outcome = account.core.disconnect(&http, preview).unwrap();
+
+        assert_eq!(outcome, disconnected(false));
+        assert!(!account.core.link_status().unwrap().linked);
+        assert!(revoked(&http));
+        let wiped = |core: &Core| {
+            with_vault(core, |v| {
+                v.data().credentials.is_empty() && v.data().org_collections.is_empty()
+            })
+        };
+        assert!(wiped(&account.core));
+        relock(&account.core, &account.password);
+        assert!(wiped(&account.core));
     }
 
     #[test]
