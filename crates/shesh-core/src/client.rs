@@ -36,6 +36,13 @@ fn desktop_platform(_os_version: &str) -> String {
     "Windows NT 10.0; Win64; x64".to_string()
 }
 
+fn release_number(version: &str) -> &str {
+    let end = version
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(version.len());
+    version[..end].trim_end_matches('.')
+}
+
 fn android_release(os_version: &str) -> &str {
     let Some(start) = os_version.find(|c: char| c.is_ascii_digit()) else {
         return "";
@@ -197,15 +204,15 @@ impl ClientKind {
         format!("{}/{version}", self.wire().user_agent_product)
     }
 
-    pub fn analytics_user_agent(self, os_version: &str, version: &str) -> String {
+    pub(crate) fn analytics_user_agent(self, os_version: &str, version: &str) -> String {
         format!(
             "Mozilla/5.0 ({}) {}",
             (self.wire().analytics_platform)(os_version),
-            self.user_agent(version)
+            self.user_agent(release_number(version))
         )
     }
 
-    pub fn analytics_device(self) -> Option<&'static str> {
+    pub(crate) fn analytics_device(self) -> Option<&'static str> {
         self.wire().analytics_device
     }
 }

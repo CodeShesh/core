@@ -25,6 +25,12 @@
   },
   {
     "client": "android",
+    "app_version": "0.2.0-preview.3",
+    "os_version": "15",
+    "user_agent": "Mozilla/5.0 (Linux; Android 15) CodeSheshAndroid/0.2.0"
+  },
+  {
+    "client": "android",
     "app_version": "0.1.0",
     "os_version": "",
     "user_agent": "Mozilla/5.0 (Linux; Android) CodeSheshAndroid/0.1.0"

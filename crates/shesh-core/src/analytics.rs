@@ -859,6 +859,7 @@ mod tests {
             (ClientKind::Android, "android", "0.1.0", "15"),
             (ClientKind::Android, "android", "0.1.0", "Android 15"),
             (ClientKind::Android, "android", "0.1.0", "14.0.1"),
+            (ClientKind::Android, "android", "0.2.0-preview.3", "15"),
             (ClientKind::Android, "android", "0.1.0", ""),
         ];
         let produced: Vec<Value> = cases

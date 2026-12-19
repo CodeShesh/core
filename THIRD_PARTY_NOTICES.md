@@ -54,4 +54,4 @@ They are used unmodified. Their source code is available at https://github.com/m
 
 ## isbot (Unlicense)
 
-`tests-js/vendor/isbot-5.1.42-patterns.json` is the bot pattern list of isbot version 5.1.42, unmodified. It is released into the public domain under the Unlicense (https://unlicense.org/). Its source is https://github.com/omrilotan/isbot/blob/v5.1.42/src/patterns.json. Only `tests-js/run.js` reads it, to check that the user agents the apps send to Umami are not taken for bots; it is not part of the library or the apps.
+`tests-js/vendor/isbot-5.1.42/` holds `index.js` and `LICENSE` from the published isbot 5.1.42 package, unmodified (https://registry.npmjs.org/isbot/-/isbot-5.1.42.tgz). It is released into the public domain under the Unlicense (https://unlicense.org/). Only `tests-js/run.js` reads it, to check that the user agents the apps send to Umami are not taken for bots; it is not part of the library or the apps.
