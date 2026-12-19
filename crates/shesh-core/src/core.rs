@@ -30,6 +30,8 @@ const MAX_PERIOD: u64 = 120;
 
 const CODES_LOCKED_ERR: &str = "codes_locked";
 
+const UPDATE_REQUIRED_ERR: &str = "app_update_required";
+
 const CONFIG_FETCH_ERR: &str = "config_fetch_failed";
 
 const SHARED_CODE_UNAVAILABLE_ERR: &str = "shared_code_unavailable";
@@ -252,6 +254,18 @@ impl Core {
         .map_err(map_vault_err)
     }
 
+    fn update_wall(&self, state: &State, vault: &Vault) -> bool {
+        state.server_update_required
+            || crate::policy::update_required(vault.client_policy(), &self.host.app_version)
+    }
+
+    fn refuse_behind_update_wall(&self, state: &State, vault: &Vault) -> Result<(), CoreError> {
+        if self.update_wall(state, vault) {
+            return Err(UPDATE_REQUIRED_ERR.into());
+        }
+        Ok(())
+    }
+
     fn adopt(&self, state: &mut State, mut vault: Vault) {
         let usable_policy = crate::policy::usable_stored_policy(
             vault.client_policy().cloned(),
@@ -389,6 +403,7 @@ impl Core {
         if vault.codes_locked(now as i64) {
             return Ok(Vec::new());
         }
+        self.refuse_behind_update_wall(&state, vault)?;
 
         let mut out = Vec::new();
         for c in usable_credentials(vault, now) {
@@ -418,6 +433,7 @@ impl Core {
         let vault = state.vault.as_ref().ok_or("locked")?;
         let now = now_unix();
         refuse_locked_codes(vault, now)?;
+        self.refuse_behind_update_wall(&state, vault)?;
         let c = usable_credential(vault, &id, now)?;
         totp::generate(
             &c.secret_base32,
@@ -603,6 +619,7 @@ impl Core {
 
         let now = now_unix();
         refuse_locked_codes(vault, now)?;
+        self.refuse_behind_update_wall(&state, vault)?;
 
         Ok(usable_credential(vault, &id, now)?.secret_base32.clone())
     }
@@ -672,6 +689,7 @@ impl Core {
 
         let now = now_unix();
         refuse_locked_codes(vault, now)?;
+        self.refuse_behind_update_wall(&state, vault)?;
         let creds = usable_credentials(vault, now);
         let content = match format.as_str() {
             "aegis-encrypted" => {
@@ -731,8 +749,7 @@ impl Core {
             last_server_check: vault.last_server_check(),
             codes_locked: vault.codes_locked(now_unix() as i64),
             server_denied: vault.server_denied(),
-            update_required: server_says_update
-                || crate::policy::update_required(stored, &current_version),
+            update_required: self.update_wall(&state, vault),
             current_version,
         })
     }

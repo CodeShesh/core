@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{commit, commit_then, now_unix, parse_id, Core, State};
+use super::{commit, commit_then, now_unix, parse_id, Core, State, UPDATE_REQUIRED_ERR};
 use crate::api::{
     api_exchange, classify_plain, join, normalize_server, send_api_once, ApiClient, ApiErr,
     HttpErr, TransportCtx, DEFAULT_SERVER_URL, LIMIT_ERR, TRANSPORT_ERR,
@@ -25,8 +25,6 @@ use crate::vault::{
 };
 
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
-
-const UPDATE_REQUIRED_ERR: &str = "app_update_required";
 
 pub(super) const CANCELLED_ERR: &str = "cancelled";
 
@@ -268,6 +266,9 @@ fn commit_restricted(
         .vault
         .as_ref()
         .and_then(|v| sync::link_identity(v.data()));
+    if matches!(restriction, Restriction::Unlinked) {
+        state.server_update_required = false;
+    }
     state
         .pending_restrictions
         .push(PendingRestriction { link, restriction });
@@ -9149,5 +9150,303 @@ mod tests {
         assert!(account.core.take_account_unlinked().unwrap().is_some());
         assert_eq!(labels(&account.core), ["Local"]);
         assert_eq!(http.sent().len(), 1);
+    }
+
+    const FLOOR_ABOVE_THE_RUNNING_VERSION: &str = "99.0.0";
+
+    struct OrgCodes {
+        account: Linked,
+        local: String,
+        shared: String,
+    }
+
+    fn org_codes_under(account: Linked, server: OrgServer, policies: Value) -> OrgCodes {
+        let mut body = server.granting(&account);
+        body["policy"] = server.policy_for(&account.user_id, &server.org_id, policies);
+        synced(&account, body);
+        let local = add_local(&account.core, "Local");
+        let shared = server.shared_local_id(&account.core);
+        OrgCodes {
+            account,
+            local,
+            shared,
+        }
+    }
+
+    fn store_policy(account: &Linked, policies: Value) {
+        let signer = PolicySigner::trusted();
+        let now = now_unix() as i64;
+        let envelope = signer
+            .envelope(
+                ClientKind::Desktop,
+                &random_id(),
+                &account.user_id,
+                policies,
+                now,
+            )
+            .to_string();
+        let (stored, _) = crate::policy::apply_response(
+            ClientKind::Desktop,
+            None,
+            Some(&envelope),
+            Some("active"),
+            Some(&account.user_id),
+            now,
+        );
+        assert!(stored.as_ref().is_some_and(|s| s.payload.is_some()));
+        account
+            .core
+            .edit(|v| {
+                v.set_client_policy(stored);
+                Ok(((), true))
+            })
+            .unwrap();
+    }
+
+    fn valid_reauth(account: &Linked) -> Reauth {
+        Reauth::Password(account.password.clone())
+    }
+
+    fn export_json(account: &Linked, reauth: Reauth) -> Result<crate::dto::ExportDto, CoreError> {
+        account.core.vault_export(reauth, "json".into(), None)
+    }
+
+    fn refuses_code_secret_and_export(account: &Linked, ids: &[&String], expected: &str) {
+        for id in ids {
+            assert_eq!(
+                code(account.core.code_for(id.to_string(), now_unix())),
+                expected
+            );
+            assert_eq!(
+                code(
+                    account
+                        .core
+                        .credential_reveal(id.to_string(), valid_reauth(account))
+                ),
+                expected
+            );
+        }
+        assert_eq!(code(export_json(account, valid_reauth(account))), expected);
+    }
+
+    fn update_refusing_server(account: &Linked, failed_save: bool) -> FakeHttp {
+        let wire = account.wire.clone();
+        let row = random_id();
+        FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == wire.kind.sync_route() {
+                if failed_save {
+                    save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                }
+                return Ok(plain(426, "{}"));
+            }
+            if path == wire.kind.devices_route() {
+                let rows = json!([{ "id": row, "install_id": wire.install_id }]);
+                return Ok(wire.sealed(req, 200, &rows));
+            }
+            Ok(plain(200, ""))
+        })
+    }
+
+    fn update_required(core: &Core) -> bool {
+        core.policy_status().unwrap().update_required
+    }
+
+    #[test]
+    fn no_code_secret_or_export_comes_out_while_the_organization_requires_an_update() {
+        let (account, server) = org_linked(true);
+        let org = org_codes_under(
+            account,
+            server,
+            json!({ "min_app_version": FLOOR_ABOVE_THE_RUNNING_VERSION }),
+        );
+        let core = &org.account.core;
+        assert!(update_required(core));
+        assert!(!core.lock_state().unwrap().server_update_required);
+
+        assert_eq!(code(core.codes_now()), UPDATE_REQUIRED_ERR);
+        refuses_code_secret_and_export(
+            &org.account,
+            &[&org.local, &org.shared],
+            UPDATE_REQUIRED_ERR,
+        );
+
+        assert_eq!(labels(core), ["Local", "Own", "Shared"]);
+        assert_eq!(core.disconnect_preview().unwrap().kept_count, 1);
+        let status = core.policy_status().unwrap();
+        assert!(status.update_required && !status.codes_locked);
+    }
+
+    #[test]
+    fn no_code_secret_or_export_comes_out_while_the_server_requires_an_update() {
+        let (account, server) = org_linked(true);
+        let org = org_codes_under(account, server, json!({}));
+        let core = &org.account.core;
+        assert_eq!(core.codes_now().unwrap().len(), 3);
+        let refusing = FakeHttp::answering(|_| Ok(plain(426, "{}")));
+
+        assert_eq!(
+            core.sync_now(&refusing, true).unwrap().errors,
+            [UPDATE_REQUIRED_ERR]
+        );
+
+        let status = core.policy_status().unwrap();
+        assert!(status.update_required);
+        assert_eq!(status.min_app_version, None);
+        assert_eq!(code(core.codes_now()), UPDATE_REQUIRED_ERR);
+        refuses_code_secret_and_export(
+            &org.account,
+            &[&org.local, &org.shared],
+            UPDATE_REQUIRED_ERR,
+        );
+        assert_eq!(labels(core), ["Local", "Own", "Shared"]);
+        assert_eq!(core.disconnect_preview().unwrap().kept_count, 1);
+    }
+
+    #[test]
+    fn a_version_floor_equal_to_the_running_version_leaves_codes_secrets_and_export_available() {
+        let (account, server) = org_linked(true);
+        let running = account.core.policy_status().unwrap().current_version;
+        let org = org_codes_under(account, server, json!({ "min_app_version": running }));
+        let core = &org.account.core;
+        let status = core.policy_status().unwrap();
+        assert_eq!(status.min_app_version, Some(running));
+        assert!(!status.update_required);
+
+        assert_eq!(core.codes_now().unwrap().len(), 3);
+        for id in [&org.local, &org.shared] {
+            core.code_for(id.clone(), now_unix()).unwrap();
+            core.credential_reveal(id.clone(), valid_reauth(&org.account))
+                .unwrap();
+        }
+        assert_eq!(
+            export_json(&org.account, valid_reauth(&org.account))
+                .unwrap()
+                .count,
+            3
+        );
+    }
+
+    #[test]
+    fn the_older_refusals_still_answer_first_while_an_update_is_required() {
+        let locked = linked(ClientKind::Desktop);
+        let local = add_local(&locked.core, "Local");
+        store_policy(
+            &locked,
+            json!({
+                "min_app_version": FLOOR_ABOVE_THE_RUNNING_VERSION,
+                "require_server_check": true,
+                "offline_grace_hours": 1,
+            }),
+        );
+        let status = locked.core.policy_status().unwrap();
+        assert!(status.update_required && status.codes_locked);
+        assert!(locked.core.codes_now().unwrap().is_empty());
+        refuses_code_secret_and_export(&locked, &[&local], "codes_locked");
+
+        let reauth_failing = linked(ClientKind::Desktop);
+        let local = add_local(&reauth_failing.core, "Local");
+        store_policy(
+            &reauth_failing,
+            json!({ "min_app_version": FLOOR_ABOVE_THE_RUNNING_VERSION }),
+        );
+        assert!(update_required(&reauth_failing.core));
+        let wrong = Reauth::Password(random_id());
+        assert_eq!(
+            code(reauth_failing.core.credential_reveal(local, wrong.clone())),
+            "wrong_password"
+        );
+        assert_eq!(code(export_json(&reauth_failing, wrong)), "wrong_password");
+
+        let export_forbidden = linked(ClientKind::Desktop);
+        add_local(&export_forbidden.core, "Local");
+        store_policy(
+            &export_forbidden,
+            json!({
+                "min_app_version": FLOOR_ABOVE_THE_RUNNING_VERSION,
+                "forbid_export": true,
+            }),
+        );
+        assert!(update_required(&export_forbidden.core));
+        assert_eq!(
+            code(export_json(
+                &export_forbidden,
+                valid_reauth(&export_forbidden)
+            )),
+            "export_forbidden_by_org"
+        );
+    }
+
+    #[test]
+    fn a_disconnect_under_an_update_required_answer_leaves_no_update_wall() {
+        let account = linked(ClientKind::Desktop);
+        let local = add_local(&account.core, "Local");
+        store_policy(
+            &account,
+            json!({
+                "min_app_version": FLOOR_ABOVE_THE_RUNNING_VERSION,
+                "require_server_check": true,
+                "offline_grace_hours": 1,
+            }),
+        );
+        let before = account.core.policy_status().unwrap();
+        assert!(before.codes_locked && before.update_required);
+        let http = update_refusing_server(&account, false);
+
+        assert_eq!(
+            disconnect_now(&account.core, &http).unwrap(),
+            disconnected(false)
+        );
+
+        assert_eq!(
+            line(&http.sent()[0]),
+            format!("GET {}", ClientKind::Desktop.sync_route())
+        );
+        assert!(revoked(&http));
+        assert!(!account.core.link_status().unwrap().linked);
+        let after = account.core.policy_status().unwrap();
+        assert!(!after.update_required);
+        assert!(!after.codes_locked);
+        account.core.code_for(local, now_unix()).unwrap();
+    }
+
+    #[test]
+    fn a_server_unlink_after_an_update_required_answer_leaves_no_update_wall() {
+        let account = linked(ClientKind::Desktop);
+        let local = add_local(&account.core, "Local");
+        let refusing = FakeHttp::answering(|_| Ok(plain(426, "{}")));
+        assert_eq!(
+            account.core.sync_now(&refusing, true).unwrap().errors,
+            [UPDATE_REQUIRED_ERR]
+        );
+        assert!(update_required(&account.core));
+        let unlinked = json!({ "detail": ClientKind::Desktop.unlinked_code() }).to_string();
+        let unlinking = FakeHttp::answering(move |_| Ok(plain(401, &unlinked)));
+
+        assert_eq!(
+            code(account.core.sync_now(&unlinking, true)),
+            ClientKind::Desktop.unlinked_code()
+        );
+
+        assert!(!account.core.link_status().unwrap().linked);
+        assert!(!update_required(&account.core));
+        account.core.code_for(local, now_unix()).unwrap();
+    }
+
+    #[test]
+    fn a_disconnect_whose_save_fails_after_an_update_required_answer_leaves_no_update_wall() {
+        let account = linked(ClientKind::Desktop);
+        let local = add_local(&account.core, "Local");
+        let http = update_refusing_server(&account, true);
+
+        assert_eq!(code(disconnect_now(&account.core, &http)), "io_error");
+
+        assert!(!account.core.link_status().unwrap().linked);
+        assert!(!update_required(&account.core));
+        account.core.code_for(local.clone(), now_unix()).unwrap();
+        held_across_a_lock_until_a_save_succeeds(&account, |core| {
+            !core.link_status().unwrap().linked && !update_required(core)
+        });
+        account.core.code_for(local, now_unix()).unwrap();
     }
 }
