@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -10,7 +10,7 @@ use crate::api::{join, normalize_server};
 use crate::client::ClientKind;
 use crate::error::{map_vault_err, CoreError};
 use crate::http::{Http, HttpError, HttpHeader, HttpRequest};
-use crate::vault::SavedFile;
+use crate::vault::{reached_disk, SavedFile, VaultError};
 
 pub(crate) const STATE_FILE: &str = "analytics.json";
 
@@ -55,10 +55,6 @@ fn page_url(screen: &str) -> String {
     }
 }
 
-fn enabled_by_default() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct QueuedEvent {
     id: String,
@@ -67,9 +63,21 @@ struct QueuedEvent {
     url: String,
 }
 
+fn checked(event: QueuedEvent) -> Option<QueuedEvent> {
+    let fields = allowed_fields(&event.name)?;
+    Some(QueuedEvent {
+        data: event
+            .data
+            .into_iter()
+            .filter(|(field, _)| fields.contains(&field.as_str()))
+            .collect(),
+        url: page_url(event.url.strip_prefix('/').unwrap_or_default()),
+        ..event
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
-    #[serde(default = "enabled_by_default")]
     enabled: bool,
     #[serde(default)]
     umami_url: String,
@@ -82,7 +90,7 @@ struct Stored {
 impl Default for Stored {
     fn default() -> Self {
         Stored {
-            enabled: enabled_by_default(),
+            enabled: true,
             umami_url: String::new(),
             umami_website_id: String::new(),
             queue: VecDeque::new(),
@@ -98,7 +106,6 @@ impl Stored {
 
 struct Inner {
     stored: Stored,
-    sending: bool,
     file_unreadable: bool,
 }
 
@@ -111,35 +118,36 @@ pub(crate) struct Sender<'a> {
 pub(crate) struct Analytics {
     path: PathBuf,
     inner: Mutex<Option<Inner>>,
-}
-
-struct SenderClaim<'a>(&'a Analytics);
-
-impl Drop for SenderClaim<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.with(|inner| inner.sending = false);
-    }
+    sender: Mutex<()>,
 }
 
 fn load(path: &Path) -> Inner {
     let read = match std::fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Stored::default()),
         Err(_) => None,
-        Ok(raw) => serde_json::from_slice(&raw).ok(),
+        Ok(raw) => serde_json::from_slice::<Stored>(&raw).ok(),
     };
-    Inner {
-        file_unreadable: read.is_none(),
-        stored: read.unwrap_or(Stored {
-            enabled: false,
-            ..Stored::default()
-        }),
-        sending: false,
+    match read {
+        Some(stored) => Inner {
+            stored: Stored {
+                queue: stored.queue.into_iter().filter_map(checked).collect(),
+                ..stored
+            },
+            file_unreadable: false,
+        },
+        None => Inner {
+            stored: Stored {
+                enabled: false,
+                ..Stored::default()
+            },
+            file_unreadable: true,
+        },
     }
 }
 
-fn persist(path: &Path, stored: &Stored) -> Result<(), CoreError> {
-    let bytes = serde_json::to_vec_pretty(stored).map_err(|_| "serialization_error")?;
-    crate::vault::write_copy(SavedFile::Analytics, path, &bytes).map_err(map_vault_err)
+fn persist(path: &Path, stored: &Stored) -> Result<(), VaultError> {
+    let bytes = serde_json::to_vec_pretty(stored).map_err(|_| VaultError::Serialization)?;
+    crate::vault::write_copy(SavedFile::Analytics, path, &bytes)
 }
 
 fn event_request(
@@ -180,7 +188,17 @@ impl Analytics {
         Analytics {
             path: data_dir.join(STATE_FILE),
             inner: Mutex::new(None),
+            sender: Mutex::new(()),
         }
+    }
+
+    fn save(&self, inner: &mut Inner, next: Stored) -> Result<(), CoreError> {
+        let saved = persist(&self.path, &next);
+        if reached_disk(&saved) {
+            inner.stored = next;
+            inner.file_unreadable = false;
+        }
+        saved.map_err(map_vault_err)
     }
 
     fn with<T>(&self, change: impl FnOnce(&mut Inner) -> T) -> Result<T, CoreError> {
@@ -195,31 +213,30 @@ impl Analytics {
 
     pub(crate) fn set_enabled(&self, enabled: bool) -> Result<(), CoreError> {
         self.with(|inner| {
-            if enabled {
-                let next = Stored {
-                    enabled,
-                    ..inner.stored.clone()
-                };
-                persist(&self.path, &next)?;
-                inner.stored = next;
-            } else {
-                inner.stored.enabled = enabled;
+            if !enabled {
+                inner.stored.enabled = false;
                 inner.stored.queue.clear();
-                persist(&self.path, &inner.stored)?;
             }
-            inner.file_unreadable = false;
-            Ok(())
+            let next = Stored {
+                enabled,
+                ..inner.stored.clone()
+            };
+            self.save(inner, next)
         })?
     }
 
     pub(crate) fn set_config(&self, umami_url: &str, website_id: &str) -> Result<(), CoreError> {
         self.with(|inner| {
-            inner.stored.umami_url = umami_url.trim().to_string();
-            inner.stored.umami_website_id = website_id.trim().to_string();
+            let next = Stored {
+                umami_url: umami_url.trim().to_string(),
+                umami_website_id: website_id.trim().to_string(),
+                ..inner.stored.clone()
+            };
             if inner.file_unreadable {
+                inner.stored = next;
                 return Ok(());
             }
-            persist(&self.path, &inner.stored)
+            self.save(inner, next)
         })?
     }
 
@@ -229,38 +246,32 @@ impl Analytics {
         data: HashMap<String, u64>,
         screen: &str,
     ) -> Result<(), CoreError> {
-        let Some(fields) = allowed_fields(&name) else {
+        let Some(event) = checked(QueuedEvent {
+            id: Uuid::new_v4().to_string(),
+            name,
+            data: data.into_iter().collect(),
+            url: format!("/{screen}"),
+        }) else {
             return Ok(());
         };
         self.with(|inner| {
             if !inner.stored.sends() {
                 return Ok(());
             }
-            let data = data
-                .into_iter()
-                .filter(|(field, _)| fields.contains(&field.as_str()))
-                .collect();
-            inner.stored.queue.push_back(QueuedEvent {
-                id: Uuid::new_v4().to_string(),
-                name,
-                data,
-                url: page_url(screen),
-            });
-            while inner.stored.queue.len() > QUEUE_CAP {
-                inner.stored.queue.pop_front();
+            let mut next = inner.stored.clone();
+            next.queue.push_back(event);
+            while next.queue.len() > QUEUE_CAP {
+                next.queue.pop_front();
             }
-            persist(&self.path, &inner.stored)
+            self.save(inner, next)
         })?
     }
 
-    fn claim_sender(&self) -> Result<Option<SenderClaim<'_>>, CoreError> {
-        let claimed = self.with(|inner| !std::mem::replace(&mut inner.sending, true))?;
-        Ok(claimed.then(|| SenderClaim(self)))
-    }
-
     pub(crate) fn flush(&self, http: &dyn Http, sender: &Sender<'_>) -> Result<(), CoreError> {
-        let Some(_claim) = self.claim_sender()? else {
-            return Ok(());
+        let _sending = match self.sender.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(()),
         };
         loop {
             let next = self.with(|inner| {
@@ -290,7 +301,8 @@ impl Analytics {
                 if inner.stored.queue.len() == before {
                     return Ok(());
                 }
-                persist(&self.path, &inner.stored)
+                let next = inner.stored.clone();
+                self.save(inner, next)
             })??;
         }
     }
@@ -569,12 +581,26 @@ mod tests {
     }
 
     #[test]
-    fn analytics_is_on_by_default() {
+    fn analytics_is_on_by_default_only_when_there_is_no_file() {
         let s = unconfigured(ClientKind::Desktop);
         assert!(s.core.analytics_enabled().unwrap());
 
-        std::fs::write(s.dir.path().join(STATE_FILE), r#"{"queue":[]}"#).unwrap();
-        assert!(s.reopened().analytics_enabled().unwrap());
+        let path = s.dir.path().join(STATE_FILE);
+        let saved = json!({ "umami_url": UMAMI, "umami_website_id": s.website, "queue": [] })
+            .to_string()
+            .into_bytes();
+        std::fs::write(&path, &saved).unwrap();
+        let reopened = s.reopened();
+        reopened
+            .fetch_config(&config_answer(UMAMI, &s.website))
+            .unwrap();
+        track(&reopened, "app_opened", &[]);
+        let http = recorder();
+        reopened.analytics_flush(&http).unwrap();
+
+        assert!(!reopened.analytics_enabled().unwrap());
+        assert!(http.sent().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
 
     #[test]
@@ -901,5 +927,136 @@ mod tests {
         assert_nothing_is_sent_or_saved(&s);
         assert!(path.is_dir());
         assert!(!s.dir.path().join(format!("{STATE_FILE}.tmp")).exists());
+    }
+
+    const SAVE_STEPS: [SaveStep; 4] = [
+        SaveStep::Write,
+        SaveStep::SyncFile,
+        SaveStep::Rename,
+        SaveStep::SyncDir,
+    ];
+
+    fn renamed(step: SaveStep) -> bool {
+        step == SaveStep::SyncDir
+    }
+
+    fn queued_on_disk(s: &Setup) -> usize {
+        s.stored()["queue"].as_array().unwrap().len()
+    }
+
+    #[test]
+    fn turning_analytics_on_is_applied_once_the_file_was_replaced() {
+        for step in SAVE_STEPS {
+            let s = configured(ClientKind::Desktop);
+            s.core.analytics_set_enabled(false).unwrap();
+
+            save_faults::fail_once_at(SavedFile::Analytics, step);
+            assert_eq!(
+                s.core.analytics_set_enabled(true).unwrap_err().code(),
+                "io_error"
+            );
+
+            assert_eq!(
+                s.core.analytics_enabled().unwrap(),
+                renamed(step),
+                "{step:?}"
+            );
+            assert_eq!(s.stored()["enabled"], renamed(step), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn turning_analytics_off_is_applied_whatever_the_file_write_did() {
+        for step in SAVE_STEPS {
+            let s = configured(ClientKind::Desktop);
+            track_sync(&s.core, 0);
+
+            save_faults::fail_once_at(SavedFile::Analytics, step);
+            assert_eq!(
+                s.core.analytics_set_enabled(false).unwrap_err().code(),
+                "io_error"
+            );
+
+            assert!(!s.core.analytics_enabled().unwrap(), "{step:?}");
+            assert_eq!(s.stored()["enabled"], !renamed(step), "{step:?}");
+            assert_eq!(queued_on_disk(&s), usize::from(!renamed(step)), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_tracked_event_is_queued_once_the_file_was_replaced() {
+        for step in SAVE_STEPS {
+            let s = configured(ClientKind::Desktop);
+
+            save_faults::fail_once_at(SavedFile::Analytics, step);
+            let tracked = s.core.analytics_track(
+                "app_opened".to_string(),
+                HashMap::new(),
+                "main".to_string(),
+            );
+            assert_eq!(tracked.unwrap_err().code(), "io_error");
+
+            assert_eq!(queued_on_disk(&s), usize::from(renamed(step)), "{step:?}");
+            let http = recorder();
+            s.core.analytics_flush(&http).unwrap();
+            assert_eq!(http.sent().len(), usize::from(renamed(step)), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn queued_events_loaded_from_the_file_pass_the_same_checks() {
+        let s = unconfigured(ClientKind::Desktop);
+        let id = || Uuid::new_v4().to_string();
+        let saved = json!({
+            "enabled": true,
+            "umami_url": UMAMI,
+            "umami_website_id": s.website,
+            "queue": [
+                { "id": id(), "name": "secret_revealed", "data": {}, "url": "/main" },
+                {
+                    "id": id(),
+                    "name": "codes_imported",
+                    "data": { "count": 2, "label": 5 },
+                    "url": "/work-account",
+                },
+                { "id": id(), "name": "sync_completed", "data": { "pulled": 1 }, "url": "/settings" },
+            ],
+        });
+        std::fs::write(s.dir.path().join(STATE_FILE), saved.to_string()).unwrap();
+
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+
+        let install_id = s.core.install_state().unwrap().install_id;
+        let sent: Vec<Value> = bodies(&http)
+            .iter()
+            .map(|b| {
+                let p = &b["payload"];
+                json!([p["name"], p["data"], p["url"]])
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                json!(["codes_imported", { "count": 2, "install_id": install_id }, "/"]),
+                json!(["sync_completed", { "pulled": 1, "install_id": install_id }, "/settings"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_flush_that_panicked_does_not_block_later_flushes() {
+        let s = configured(ClientKind::Desktop);
+        track_sync(&s.core, 0);
+        let panicking = FakeHttp::answering(|_| panic!("http_panicked"));
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.core.analytics_flush(&panicking)
+        }));
+        assert!(outcome.is_err());
+
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+        assert_eq!(pulled(&http), vec![0]);
     }
 }

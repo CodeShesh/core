@@ -614,8 +614,8 @@ pub(crate) fn write_copy(file: SavedFile, target: &Path, bytes: &[u8]) -> Result
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     save_step(file, SaveStep::SyncDir, || sync_dir(dir)).map_err(|e| match file {
-        SavedFile::Vault => VaultError::NotDurable(e),
-        SavedFile::Backup | SavedFile::Analytics => VaultError::Io(e),
+        SavedFile::Vault | SavedFile::Analytics => VaultError::NotDurable(e),
+        SavedFile::Backup => VaultError::Io(e),
     })
 }
 
