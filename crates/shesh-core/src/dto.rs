@@ -25,6 +25,23 @@ pub struct CredentialDto {
     pub is_shared: bool,
     pub shared_by: Option<String>,
     pub collection_ids: Vec<String>,
+    pub rejected: Vec<RejectedEditDto>,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditGroup {
+    Identity,
+    Folders,
+    Totp,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RejectedEditDto {
+    pub group: EditGroup,
+    pub code: String,
 }
 
 impl CredentialDto {
@@ -42,6 +59,14 @@ impl CredentialDto {
             is_shared: c.is_shared,
             shared_by: c.shared_by.clone(),
             collection_ids: c.collection_ids.clone(),
+            rejected: [
+                (EditGroup::Identity, &c.rejected.identity),
+                (EditGroup::Folders, &c.rejected.folders),
+                (EditGroup::Totp, &c.rejected.totp),
+            ]
+            .into_iter()
+            .filter_map(|(group, code)| code.clone().map(|code| RejectedEditDto { group, code }))
+            .collect(),
         }
     }
 }
@@ -270,14 +295,53 @@ pub struct LinkStatusDto {
     pub needs_reauth: bool,
     pub plan_max_credentials: Option<i64>,
     pub credentials_used: u32,
+    pub credential_room: Option<u32>,
     pub offline: bool,
     pub next_retry_at: u64,
 }
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisconnectCodeDto {
+    pub id: String,
+    pub label: String,
+    pub account: Option<String>,
+    pub is_shared: bool,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisconnectPreviewDto {
+    pub pending_changes: u32,
+    pub deleted: Vec<DisconnectCodeDto>,
+    pub kept: Vec<DisconnectCodeDto>,
+    pub deleted_count: u32,
+    pub kept_count: u32,
+    pub server_url: Option<String>,
+    pub transport_public_key: Option<String>,
+    pub local_changes: u64,
+}
+
+impl DisconnectPreviewDto {
+    pub(crate) fn still_describes(&self, accepted: &DisconnectPreviewDto) -> bool {
+        let ids = |preview: &DisconnectPreviewDto| {
+            let mut ids: Vec<String> = preview.deleted.iter().map(|c| c.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        self.server_url == accepted.server_url
+            && self.transport_public_key == accepted.transport_public_key
+            && self.local_changes == accepted.local_changes
+            && ids(self) == ids(accepted)
+    }
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LinkDisconnectedDto {
-    pub server_unreachable: bool,
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DisconnectOutcome {
+    Disconnected { server_unreachable: bool },
+    DisconnectChanged { preview: DisconnectPreviewDto },
 }
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -286,6 +350,16 @@ pub struct AccountUnlinkedDto {
     pub credentials_removed: u32,
     pub folders_removed: u32,
     pub credentials_kept: u32,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceDto {
+    pub id: String,
+    pub name: Option<String>,
+    pub app_version: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub is_this_device: bool,
 }
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]

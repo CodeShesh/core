@@ -17,7 +17,7 @@ pub(crate) enum HttpErr {
     LimitReached,
     InTrash,
     UpdateRequired,
-    AccountDenied,
+    Suspended(&'static str),
     Transport,
     TransportKeyRequired,
     TransportDowngraded,
@@ -38,6 +38,7 @@ pub(crate) enum ApiErr {
     Unauthorized,
     Unlinked,
     Detail(String),
+    Suspended(&'static str),
     Network,
     RelinkRequired,
     Cancelled,
@@ -100,8 +101,8 @@ pub(crate) fn classify_plain(client: ClientKind, status: u16, body: &str) -> Htt
         403 => {
             if body.contains(LIMIT_ERR) {
                 HttpErr::LimitReached
-            } else if crate::sync::server_denies_account(Some(status), body) {
-                HttpErr::AccountDenied
+            } else if let Some(code) = crate::sync::account_suspension(Some(status), body) {
+                HttpErr::Suspended(code)
             } else {
                 HttpErr::Other
             }
@@ -251,6 +252,9 @@ pub(crate) fn api_answer(
             }
         }
         _ => {
+            if let Some(code) = crate::sync::account_suspension(Some(status), text) {
+                return Err(ApiErr::Suspended(code));
+            }
             let body: serde_json::Value =
                 serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
             let code = body
@@ -666,7 +670,11 @@ mod tests {
         ));
         assert!(matches!(
             classify_plain(desktop, 403, r#"{"detail":"account_suspended"}"#),
-            HttpErr::AccountDenied
+            HttpErr::Suspended("account_suspended")
+        ));
+        assert!(matches!(
+            classify_plain(desktop, 403, r#"{"detail":"organization_suspended"}"#),
+            HttpErr::Suspended("organization_suspended")
         ));
         assert!(matches!(
             classify_plain(desktop, 404, ""),
@@ -740,6 +748,21 @@ mod tests {
             api_answer(ClientKind::Desktop, 500, "<html>"),
             Err(ApiErr::Detail(code)) if code == "request_failed"
         ));
+    }
+
+    #[test]
+    fn a_suspension_answer_is_told_apart_from_other_details() {
+        for code in ["account_suspended", "organization_suspended"] {
+            let body = json!({ "detail": code }).to_string();
+            assert!(matches!(
+                api_answer(ClientKind::Desktop, 403, &body),
+                Err(ApiErr::Suspended(found)) if found == code
+            ));
+            assert!(matches!(
+                api_answer(ClientKind::Desktop, 400, &body),
+                Err(ApiErr::Detail(found)) if found == code
+            ));
+        }
     }
 
     #[test]

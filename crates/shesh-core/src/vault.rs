@@ -95,6 +95,64 @@ pub struct Credential {
     pub pending: PendingEdits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_attempt: Option<CreateAttempt>,
+    #[serde(default, skip_serializing_if = "RejectedEdits::is_empty")]
+    pub rejected: RejectedEdits,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RejectedEdits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+}
+
+impl RejectedEdits {
+    pub fn is_empty(&self) -> bool {
+        self.identity.is_none() && self.folders.is_none() && self.totp.is_none()
+    }
+
+    pub fn groups(&self) -> PendingEdits {
+        PendingEdits {
+            identity: self.identity.is_some(),
+            folders: self.folders.is_some(),
+            totp: self.totp.is_some(),
+        }
+    }
+
+    pub fn reject(&mut self, groups: &PendingEdits, code: &str) {
+        for (group, slot) in [
+            (groups.identity, &mut self.identity),
+            (groups.folders, &mut self.folders),
+            (groups.totp, &mut self.totp),
+        ] {
+            if group {
+                *slot = Some(code.to_string());
+            }
+        }
+    }
+
+    pub fn keep_only(&mut self, pending: &PendingEdits) {
+        for (still_pending, slot) in [
+            (pending.identity, &mut self.identity),
+            (pending.folders, &mut self.folders),
+            (pending.totp, &mut self.totp),
+        ] {
+            if !still_pending {
+                *slot = None;
+            }
+        }
+    }
+
+    fn forget(&mut self, edited: &PendingEdits) {
+        self.keep_only(&PendingEdits {
+            identity: !edited.identity,
+            folders: !edited.folders,
+            totp: !edited.totp,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,6 +320,24 @@ pub struct Meta {
     pub organization_id: Option<String>,
     #[serde(default)]
     pub policy_in_last_answer: bool,
+    #[serde(default)]
+    pub credential_room: Option<CredentialRoom>,
+    #[serde(default)]
+    pub local_changes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CredentialRoom {
+    pub room: Option<i64>,
+    pub own_count: u64,
+}
+
+impl CredentialRoom {
+    pub fn left(&self, own_count: u64) -> Option<usize> {
+        let grown = own_count.saturating_sub(self.own_count);
+        self.room
+            .map(|room| usize::try_from(room.saturating_sub_unsigned(grown)).unwrap_or(0))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -682,6 +758,8 @@ impl Vault {
                 org_access: None,
                 organization_id: None,
                 policy_in_last_answer: false,
+                credential_room: None,
+                local_changes: 0,
             },
         };
 
@@ -860,9 +938,12 @@ impl Vault {
         let before = cred.clone();
         mutate(cred);
         cred.id = id;
-        let mut pending = cred.pending.clone();
-        pending.record_changes(&before, cred);
-        cred.pending = pending;
+        let mut edited = PendingEdits::default();
+        edited.record_changes(&before, cred);
+        cred.rejected.forget(&edited);
+        cred.pending.identity |= edited.identity;
+        cred.pending.folders |= edited.folders;
+        cred.pending.totp |= edited.totp;
         cred.updated_at = now;
         self.touch(now);
         Ok(())
@@ -908,6 +989,7 @@ impl Vault {
                 }
             }
             cred.pending.folders = true;
+            cred.rejected.folders = None;
             cred.updated_at = now;
             changed += 1;
         }
@@ -994,6 +1076,7 @@ impl Vault {
         for cred in self.data.credentials.iter_mut() {
             if cred.folder_ids.contains(&id) {
                 cred.folder_ids.retain(|fid| *fid != id);
+                cred.rejected.folders = None;
                 cred.updated_at = now;
             }
         }
@@ -1054,6 +1137,26 @@ impl Vault {
         self.data.meta.plan_max_credentials
     }
 
+    pub fn credential_room(&self) -> Option<CredentialRoom> {
+        self.data.meta.credential_room
+    }
+
+    pub fn own_credential_count(&self) -> u64 {
+        self.data
+            .credentials
+            .iter()
+            .filter(|c| !c.deleted && !c.is_shared)
+            .count() as u64
+    }
+
+    pub fn local_changes(&self) -> u64 {
+        self.data.meta.local_changes
+    }
+
+    pub fn count_local_change(&mut self) {
+        self.data.meta.local_changes = self.data.meta.local_changes.wrapping_add(1);
+    }
+
     pub fn last_sync_at(&self) -> Option<i64> {
         self.data.meta.last_sync_at
     }
@@ -1102,12 +1205,13 @@ impl Vault {
     }
 
     pub fn codes_locked(&self, now: i64) -> bool {
-        crate::policy::codes_locked_offline(
-            self.client_policy(),
-            self.last_server_check(),
-            self.server_denied(),
-            now,
-        )
+        self.server_denied()
+            || crate::policy::codes_locked_offline(
+                self.client_policy(),
+                self.last_server_check(),
+                self.server_denied(),
+                now,
+            )
     }
 
     pub fn org_access_granted(&self) -> bool {
@@ -1176,6 +1280,11 @@ impl Vault {
         self.touch(now_unix());
     }
 
+    pub fn set_credential_room(&mut self, room: Option<CredentialRoom>) {
+        self.data.meta.credential_room = room;
+        self.touch(now_unix());
+    }
+
     pub fn set_access_token(&mut self, access_token: String) {
         self.data.meta.access_token = Some(access_token);
         self.touch(now_unix());
@@ -1188,6 +1297,7 @@ impl Vault {
         self.data.meta.linked_language = None;
         self.data.meta.last_sync_at = None;
         self.data.meta.plan_max_credentials = None;
+        self.data.meta.credential_room = None;
         self.data.meta.linked_user_id = None;
         self.data.meta.client_policy = None;
         self.data.meta.last_server_check = None;
@@ -1268,6 +1378,7 @@ mod tests {
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         }
     }
 
@@ -1720,6 +1831,27 @@ mod tests {
             Vault::unlock(&bak, &new_password).expect("the backup opens with the new password");
         assert_eq!(backup.list_credentials().len(), 1);
         assert_eq!(backup.list_credentials()[0].label, "Bank");
+    }
+
+    #[test]
+    fn removing_a_folder_lets_a_refused_folder_change_be_sent_again() {
+        let password = Uuid::new_v4().to_string();
+        let (_dir, path) = tmp_vault_path();
+        let mut v = Vault::create(&path, &password).unwrap();
+        let home = v.add_folder("Home");
+        let work = v.add_folder("Work");
+        let cid = v.add_credential(sample_credential("Mail", &random_secret()));
+        v.update_credential(cid, |c| c.folder_ids = vec![home, work])
+            .unwrap();
+        let cred = v.data.credentials.iter_mut().find(|c| c.id == cid).unwrap();
+        cred.rejected.folders = Some("invalid_value".into());
+
+        v.remove_folder(work).unwrap();
+
+        let cred = v.get_credential(cid).unwrap();
+        assert_eq!(cred.folder_ids, vec![home]);
+        assert!(cred.pending.folders);
+        assert!(cred.rejected.folders.is_none());
     }
 
     #[test]

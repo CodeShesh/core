@@ -1457,6 +1457,7 @@ mod tests {
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         }
     }
 

@@ -2,28 +2,31 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::json;
+use uuid::Uuid;
 
 use super::{commit, commit_then, now_unix, parse_id, Core, State};
 use crate::api::{
     api_exchange, classify_plain, join, normalize_server, send_api_once, ApiClient, ApiErr,
     HttpErr, TransportCtx, DEFAULT_SERVER_URL, LIMIT_ERR, TRANSPORT_ERR,
 };
+use crate::client::ClientKind;
 use crate::dto::{
-    AccountUnlinkedDto, LinkDisconnectedDto, LinkPollDto, LinkStartDto, LinkStatusDto,
-    PendingLinkDto, SyncReport,
+    AccountUnlinkedDto, DeviceDto, DisconnectCodeDto, DisconnectOutcome, DisconnectPreviewDto,
+    LinkPollDto, LinkStartDto, LinkStatusDto, PendingLinkDto, SyncReport,
 };
 use crate::error::{map_vault_err, CoreError};
 use crate::http::{Http, HttpError, HttpHeader, HttpRequest, HttpResponse};
 use crate::policy::StoredClientPolicy;
 use crate::sync::{self, CredentialPush, FolderPush, NetGate, NetHealth, SyncPullResponse};
-use crate::vault::{reached_disk, Credential, PendingEdits, PendingLink, Vault};
+use crate::vault::{
+    reached_disk, CreateState, Credential, CredentialRoom, PendingEdits, PendingLink, Vault,
+};
 
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
 const UPDATE_REQUIRED_ERR: &str = "app_update_required";
-
-const ACCOUNT_DENIED_ERR: &str = "account_access_denied";
 
 pub(super) const CANCELLED_ERR: &str = "cancelled";
 
@@ -38,6 +41,16 @@ const LINK_ACCOUNT_MISMATCH_ERR: &str = "link_account_mismatch";
 const LINK_ACCOUNT_UNKNOWN_ERR: &str = "link_account_unknown";
 
 const NETWORK_ERR: &str = "network_error";
+
+const SYNC_IN_PROGRESS_ERR: &str = "sync_in_progress";
+
+const DEVICE_NOT_FOUND_ERR: &str = "device_not_found";
+
+const DEVICE_IS_THIS_DEVICE_ERR: &str = "device_is_this_device";
+
+const SAVE_FAILED_ERRS: [&str; 3] = ["io_error", "serialization_error", "crypto_error"];
+
+const SUSPENSION_ERRS: [&str; 2] = [sync::DENIED_ACCOUNT_SUSPENDED, sync::DENIED_ORG_SUSPENDED];
 
 const PENDING_LINK_WINDOW_SECONDS: i64 = 900;
 
@@ -170,6 +183,13 @@ impl<'a> Operation<'a> {
     }
 }
 
+struct AuthedCall<'a> {
+    op: Operation<'a>,
+    server: String,
+    token: String,
+    tp: TransportCtx,
+}
+
 impl Http for Operation<'_> {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         if self.ensure_current().is_err() {
@@ -287,6 +307,7 @@ enum RefreshOutcome {
         server_public_key: Option<String>,
     },
     Unlinked,
+    Suspended(&'static str),
     Refused,
     Unreachable,
     Downgraded,
@@ -320,6 +341,9 @@ fn refresh_token(
         } else {
             RefreshOutcome::Refused
         };
+    }
+    if let Some(code) = sync::account_suspension(Some(status), &body) {
+        return RefreshOutcome::Suspended(code);
     }
     if !(200..300).contains(&status) {
         return RefreshOutcome::Refused;
@@ -387,6 +411,41 @@ fn api_send_json_status(
     }
 }
 
+enum EditAnswer {
+    Applied,
+    Refused(PendingEdits, String),
+    Failed(HttpErr),
+}
+
+fn send_edit(
+    client: &ApiClient<'_>,
+    server: &str,
+    request: sync::EditRequest,
+    path: &str,
+    token: &str,
+    body: &serde_json::Value,
+    tp: &TransportCtx,
+) -> EditAnswer {
+    let method = match request {
+        sync::EditRequest::Put => "PUT",
+        sync::EditRequest::Rotate => "POST",
+    };
+    let (status, text) = match api_exchange(client, server, method, path, token, Some(body), tp) {
+        Ok(answer) => answer,
+        Err(e) => return EditAnswer::Failed(e),
+    };
+    if (200..300).contains(&status) {
+        return EditAnswer::Applied;
+    }
+    match classify_plain(client.kind(), status, &text) {
+        HttpErr::Other => match sync::edit_refusal(request, &text) {
+            Some((groups, code)) => EditAnswer::Refused(groups, code),
+            None => EditAnswer::Failed(HttpErr::Other),
+        },
+        failure => EditAnswer::Failed(failure),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum DeviceRevoke {
     Removed,
@@ -434,6 +493,37 @@ fn revoke_this_device(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct OwnDeviceRow {
+    link_epoch: u64,
+    id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct DeviceRow {
+    id: String,
+    install_id: String,
+    hostname: Option<String>,
+    device_model: Option<String>,
+    app_version: Option<String>,
+    last_seen: Option<String>,
+}
+
+impl DeviceRow {
+    fn into_dto(self, kind: ClientKind, this_install_id: &str) -> DeviceDto {
+        DeviceDto {
+            is_this_device: self.install_id == this_install_id,
+            id: self.id,
+            name: match kind {
+                ClientKind::Desktop => self.hostname,
+                ClientKind::Android => self.device_model,
+            },
+            app_version: self.app_version,
+            last_seen_at: self.last_seen,
+        }
+    }
+}
+
 fn awaits_answer(pending: &PendingLink) -> bool {
     pending.access_token.is_none()
 }
@@ -469,20 +559,97 @@ fn remember_user_id(next: &mut Vault, me: &serde_json::Value) {
     }
 }
 
-fn remember_me(state: &mut State, me: &serde_json::Value, with_plan_limit: bool) {
+fn organization_room(me: &serde_json::Value, own_count: u64) -> Option<CredentialRoom> {
+    let in_organization = me
+        .get("organization_name")
+        .and_then(|name| name.as_str())
+        .is_some_and(|name| !name.trim().is_empty());
+    let room = match me.get("credential_room")? {
+        serde_json::Value::Null => None,
+        room => Some(room.as_i64()?),
+    };
+    in_organization.then_some(CredentialRoom { room, own_count })
+}
+
+fn remember_quota(next: &mut Vault, me: &serde_json::Value) {
+    if let Some(max) = me.get("plan_max_credentials").map(|max| max.as_i64()) {
+        if next.plan_max_credentials() != max {
+            next.set_plan_max_credentials(max);
+        }
+    }
+    let room = organization_room(me, next.own_credential_count());
+    if next.credential_room() != room {
+        next.set_credential_room(room);
+    }
+}
+
+fn remember_me(state: &mut State, me: &serde_json::Value) {
     let Some(v) = state.vault.as_ref() else {
         return;
     };
     let mut next = v.clone();
-    if with_plan_limit {
-        if let Some(field) = me.get("plan_max_credentials") {
-            next.set_plan_max_credentials(field.as_i64());
-        }
-    }
+    remember_quota(&mut next, me);
     remember_user_id(&mut next, me);
     if next.data() != v.data() {
         let _ = commit(state, next);
     }
+}
+
+fn sync_reachability(out: &Result<SyncReport, CoreError>) -> Option<bool> {
+    match out {
+        Err(e) if [CANCELLED_ERR, SKIPPED_ERR, LINK_IN_PROGRESS_ERR].contains(&e.code()) => None,
+        Ok(r) => Some(!r.offline),
+        Err(_) => Some(true),
+    }
+}
+
+fn disconnect_code(c: &Credential, shown: bool) -> DisconnectCodeDto {
+    DisconnectCodeDto {
+        id: c.id.to_string(),
+        label: if shown {
+            c.label.clone()
+        } else {
+            String::new()
+        },
+        account: c.account.clone().filter(|_| shown),
+        is_shared: c.is_shared,
+    }
+}
+
+fn disconnect_preview_of(v: &Vault) -> Result<DisconnectPreviewDto, CoreError> {
+    sync::link_identity(v.data()).ok_or("not_linked")?;
+    let now = now_unix() as i64;
+    let codes_locked = v.codes_locked(now);
+    let org_usable = v.org_material_usable(now);
+    let code = |c: &Credential| disconnect_code(c, !codes_locked && (org_usable || !c.is_shared));
+    let (kept, deleted): (Vec<&Credential>, Vec<&Credential>) = v
+        .list_credentials()
+        .into_iter()
+        .partition(|c| sync::kept_after_unlink(c));
+    let unsent_codes = sync::plan_credential_push(v.data(), &HashSet::new())
+        .into_iter()
+        .filter(|push| !matches!(push, CredentialPush::PurgeTombstone(_)))
+        .count();
+    let unsent_folders = sync::plan_folder_push(v.data())
+        .into_iter()
+        .filter(|push| !matches!(push, FolderPush::PurgeTombstone(_)))
+        .count();
+    let unsettled_deletions = v
+        .data()
+        .credentials
+        .iter()
+        .filter(|c| c.deleted && matches!(c.create_state(), CreateState::SentUnknown { .. }))
+        .count();
+    Ok(DisconnectPreviewDto {
+        pending_changes: (unsent_codes + unsent_folders + unsettled_deletions) as u32,
+        deleted_count: deleted.len() as u32,
+        kept_count: kept.len() as u32,
+        deleted: deleted.into_iter().map(code).collect(),
+        kept: kept.into_iter().map(code).collect(),
+        server_url: v.server_url().map(String::from),
+        transport_public_key: v.transport_public_key().map(String::from),
+        local_changes: v.local_changes(),
+    })
 }
 
 fn says_account_mismatch(body: &[u8]) -> bool {
@@ -654,13 +821,16 @@ impl Core {
     fn apply_account_denied(&self, op: &Operation) -> Result<(), CoreError> {
         let mut state = op.current_state()?;
         state.denials += 1;
-        let v = state.vault.as_ref().ok_or("locked")?;
-        if !crate::policy::requires_server_check(v.client_policy()) {
-            return Ok(());
-        }
-        let mut next = v.clone();
+        let mut next = state.vault.as_ref().ok_or("locked")?.clone();
         Restriction::Denied.apply(&mut next, now_unix() as i64);
         commit_restricted(&mut state, Restriction::Denied, next)
+    }
+
+    fn suspended_code(&self, op: &Operation, code: &str) -> CoreError {
+        match self.apply_account_denied(op) {
+            Ok(()) => code.into(),
+            Err(e) => e,
+        }
     }
 
     fn persist_refresh(
@@ -710,6 +880,7 @@ impl Core {
     ) -> Result<Option<RunStop>, CoreError> {
         match failure {
             HttpErr::Unlinked => self.sync_unlinked(op).map(|_| None),
+            HttpErr::Suspended(code) => Err(self.suspended_code(op, code)),
             HttpErr::Cancelled => Ok(Some(RunStop::Cancelled)),
             HttpErr::TransportKeyRequired => {
                 report
@@ -758,7 +929,7 @@ impl Core {
         };
         if relink && !user_id_known {
             if let Err(e) = self.authed_api(http, "GET", ME_ROUTE, None, |state, me| {
-                remember_me(state, me, false)
+                remember_me(state, me)
             }) {
                 let dead_link = ["reauth_required", kind.unlinked_code()];
                 if !dead_link.contains(&e.code()) {
@@ -899,11 +1070,11 @@ impl Core {
         Err(refusal.into())
     }
 
-    fn new_link_user_id(
+    fn new_link_me(
         &self,
         op: &Operation,
         pending: &PendingLink,
-    ) -> Result<Option<String>, CoreError> {
+    ) -> Result<Option<serde_json::Value>, CoreError> {
         let (Some(token), Some(server_public_key)) = (
             pending.access_token.as_deref(),
             pending.transport_server_public_key.clone(),
@@ -925,8 +1096,9 @@ impl Core {
             None,
             &tp,
         ) {
-            Ok(me) => Ok(user_id_of(&me)),
+            Ok(me) => Ok(Some(me)),
             Err(ApiErr::Detail(code)) => Err(code.into()),
+            Err(ApiErr::Suspended(code)) => Err(code.into()),
             Err(ApiErr::Network) => Err(NETWORK_ERR.into()),
             Err(ApiErr::Cancelled) => Err(op.cancelled()),
             Err(_) => Err("request_failed".into()),
@@ -934,7 +1106,7 @@ impl Core {
     }
 
     pub fn link_poll(&self, http: &dyn Http) -> Result<LinkPollDto, CoreError> {
-        let (op, server, token, install_id, private_key) = {
+        let (op, server, token, install_id, private_key, relink) = {
             let mut state = self.lock_state()?;
             let v = state.vault.as_ref().ok_or("locked")?;
             let pl = v.pending_link().ok_or("no_pending_link")?;
@@ -953,6 +1125,7 @@ impl Core {
                 pl.token.clone(),
                 pl.install_id.clone(),
                 pl.transport_private_key.clone(),
+                v.is_linked(),
             )
         };
 
@@ -975,6 +1148,14 @@ impl Core {
             HttpError::Unreachable => NETWORK_ERR.into(),
         })?;
         if !(200..300).contains(&resp.status) {
+            let text = String::from_utf8_lossy(&resp.body);
+            if let Some(code) = sync::account_suspension(Some(resp.status), &text) {
+                return Err(if relink {
+                    self.suspended_code(&op, code)
+                } else {
+                    code.into()
+                });
+            }
             if says_account_mismatch(&resp.body) {
                 self.settle_pending_link(&token, |_| None)?;
                 return Err(LINK_ACCOUNT_MISMATCH_ERR.into());
@@ -1054,7 +1235,12 @@ impl Core {
                 } else {
                     None
                 },
-                credentials_used: v.list_credentials().len() as u32,
+                credentials_used: v.own_credential_count() as u32,
+                credential_room: if v.is_linked() {
+                    super::credential_quota_left(v).map(|left| left as u32)
+                } else {
+                    None
+                },
                 offline: v.is_linked() && health.offline,
                 next_retry_at: health.next_retry_at,
             }),
@@ -1067,6 +1253,7 @@ impl Core {
                 needs_reauth: needs,
                 plan_max_credentials: None,
                 credentials_used: 0,
+                credential_room: None,
                 offline: false,
                 next_retry_at: 0,
             }),
@@ -1088,17 +1275,20 @@ impl Core {
             )
         };
 
-        let found = match known_user_id(pending.user_id.as_deref()) {
-            Some(id) => Some(id.to_string()),
-            None => match self.new_link_user_id(&op, &pending) {
-                Ok(found) => found,
+        let (found, me) = match known_user_id(pending.user_id.as_deref()) {
+            Some(id) => (Some(id.to_string()), None),
+            None => match self.new_link_me(&op, &pending) {
+                Ok(me) => (me.as_ref().and_then(user_id_of), me),
                 Err(e) if e.code() == LINK_ACCOUNT_MISMATCH_ERR => {
                     return self.refuse_pending_link(&op, LINK_ACCOUNT_MISMATCH_ERR);
                 }
                 Err(e) if relink || [CANCELLED_ERR, SKIPPED_ERR].contains(&e.code()) => {
                     return Err(e);
                 }
-                Err(_) => None,
+                Err(e) if SUSPENSION_ERRS.contains(&e.code()) => {
+                    return self.refuse_pending_link(&op, e.code());
+                }
+                Err(_) => (None, None),
             },
         };
         if relink {
@@ -1133,6 +1323,9 @@ impl Core {
             next.set_linked_user_id(found);
             next.set_pending_link(None);
             sync::forget_unsettled_deletions(next.data_mut());
+            if let Some(me) = &me {
+                remember_quota(&mut next, me);
+            }
             commit_then(&mut state, next, |state| {
                 state.needs_reauth = false;
                 state.bump_link_epoch();
@@ -1141,40 +1334,66 @@ impl Core {
         self.link_status()
     }
 
-    pub fn link_disconnect(&self, http: &dyn Http) -> Result<LinkDisconnectedDto, CoreError> {
-        let (op, server, token, tp) = {
+    pub fn disconnect_preview(&self) -> Result<DisconnectPreviewDto, CoreError> {
+        let state = self.lock_state()?;
+        disconnect_preview_of(state.vault.as_ref().ok_or("locked")?)
+    }
+
+    pub fn disconnect(
+        &self,
+        http: &dyn Http,
+        accepted: DisconnectPreviewDto,
+    ) -> Result<DisconnectOutcome, CoreError> {
+        if !self.net_begin(NetDuty::Sync, true) {
+            return Err(SYNC_IN_PROGRESS_ERR.into());
+        }
+        let synced = self.sync_now_inner(http);
+        let out = match &synced {
+            Err(e) if [CANCELLED_ERR, SKIPPED_ERR].contains(&e.code()) => Err(e.clone()),
+            Err(e) if e.code() == self.host.client.unlinked_code() => Err(e.clone()),
+            Err(e) if SAVE_FAILED_ERRS.contains(&e.code()) => Err(e.clone()),
+            _ => self.disconnect_after_sync(http, &accepted),
+        };
+        self.net_finish(NetDuty::Sync, sync_reachability(&synced));
+        out
+    }
+
+    fn disconnect_after_sync(
+        &self,
+        http: &dyn Http,
+        accepted: &DisconnectPreviewDto,
+    ) -> Result<DisconnectOutcome, CoreError> {
+        let (op, server, token, tp, saved) = {
             let mut state = self.lock_state()?;
             let v = state.vault.as_ref().ok_or("locked")?;
             if crate::policy::requires_account_link(v.client_policy()) {
                 return Err("account_link_required_by_org".into());
             }
+            let current = disconnect_preview_of(v)?;
+            if !current.still_describes(accepted) {
+                return Ok(DisconnectOutcome::DisconnectChanged { preview: current });
+            }
             let server = v.server_url().map(String::from);
             let token = v.access_token().map(String::from);
             let tp = self.transport_snapshot(&mut state);
-            state.bump_link_epoch();
-            (Operation::new(self, http, &state), server, token, tp)
-        };
-
-        let server_unreachable = match (server, token, tp) {
-            (Some(server), Some(token), Some(tp)) => {
-                match revoke_this_device(&self.api_client(&op, false), &server, &token, &tp) {
-                    DeviceRevoke::Cancelled => return Err(op.cancelled()),
-                    revoked => revoked == DeviceRevoke::ServerUnreachable,
-                }
-            }
-            (Some(_), Some(_), None) => true,
-            _ => false,
-        };
-
-        {
-            let mut state = op.current_state()?;
             let mut next = state.vault.as_ref().ok_or("locked")?.clone();
             Restriction::Unlinked.apply(&mut next, now_unix() as i64);
             state.update_base = None;
             state.needs_reauth = false;
-            commit_restricted(&mut state, Restriction::Unlinked, next)?;
-        }
-        Ok(LinkDisconnectedDto { server_unreachable })
+            let saved = commit_restricted(&mut state, Restriction::Unlinked, next);
+            (Operation::new(self, http, &state), server, token, tp, saved)
+        };
+
+        let server_unreachable = match (server, token, tp) {
+            (Some(server), Some(token), Some(tp)) => matches!(
+                revoke_this_device(&self.api_client(&op, false), &server, &token, &tp),
+                DeviceRevoke::ServerUnreachable | DeviceRevoke::Cancelled
+            ),
+            (Some(_), Some(_), None) => true,
+            _ => false,
+        };
+        saved?;
+        Ok(DisconnectOutcome::Disconnected { server_unreachable })
     }
 
     pub fn sync_now(&self, http: &dyn Http, forced: bool) -> Result<SyncReport, CoreError> {
@@ -1182,14 +1401,7 @@ impl Core {
             return Ok(SyncReport::skipped());
         }
         let out = self.sync_now_inner(http);
-        let reachable = match &out {
-            Err(e) if [CANCELLED_ERR, SKIPPED_ERR, LINK_IN_PROGRESS_ERR].contains(&e.code()) => {
-                None
-            }
-            Ok(r) => Some(!r.offline),
-            Err(_) => Some(true),
-        };
-        self.net_finish(NetDuty::Sync, reachable);
+        self.net_finish(NetDuty::Sync, sync_reachability(&out));
         match out {
             Err(e) if e.code() == SKIPPED_ERR => Ok(SyncReport::skipped()),
             out => out,
@@ -1198,7 +1410,7 @@ impl Core {
 
     fn sync_now_inner(&self, http: &dyn Http) -> Result<SyncReport, CoreError> {
         let mut report = SyncReport::default();
-        let (op, server, mut token, last_sync_at, wants_id_map, tp) = {
+        let (op, server, mut token, last_sync_at, wants_id_map, mut tp) = {
             let mut state = self.lock_state()?;
             let (server, token) = link_snapshot(&state)?;
             let v = state.vault.as_ref().ok_or("locked")?;
@@ -1237,6 +1449,9 @@ impl Core {
                     server_public_key,
                 } => {
                     token = new_tok.clone();
+                    if let Some(key) = &server_public_key {
+                        tp.server_public_key = key.clone();
+                    }
                     self.persist_refresh(&op, new_tok, server_public_key)?;
                     match api_get_json(&client, &server, sync_route, &token, &tp) {
                         Ok(v) => v,
@@ -1248,10 +1463,8 @@ impl Core {
                             report.errors.push(UPDATE_REQUIRED_ERR.to_string());
                             return Ok(report);
                         }
-                        Err(HttpErr::AccountDenied) => {
-                            self.apply_account_denied(&op)?;
-                            report.errors.push(ACCOUNT_DENIED_ERR.to_string());
-                            return Ok(report);
+                        Err(HttpErr::Suspended(code)) => {
+                            return Err(self.suspended_code(&op, code));
                         }
                         Err(HttpErr::TransportDowngraded) => {
                             report.errors.push(TRANSPORT_ERR.to_string());
@@ -1272,6 +1485,9 @@ impl Core {
                 }
                 RefreshOutcome::Unlinked => {
                     return self.sync_unlinked(&op);
+                }
+                RefreshOutcome::Suspended(code) => {
+                    return Err(self.suspended_code(&op, code));
                 }
                 RefreshOutcome::Refused => {
                     op.current_state()?.needs_reauth = true;
@@ -1299,10 +1515,8 @@ impl Core {
                 report.errors.push(UPDATE_REQUIRED_ERR.to_string());
                 return Ok(report);
             }
-            Err(HttpErr::AccountDenied) => {
-                self.apply_account_denied(&op)?;
-                report.errors.push(ACCOUNT_DENIED_ERR.to_string());
-                return Ok(report);
+            Err(HttpErr::Suspended(code)) => {
+                return Err(self.suspended_code(&op, code));
             }
             Err(HttpErr::TransportKeyRequired) => {
                 report
@@ -1630,6 +1844,7 @@ impl Core {
         let mut creates_answered: Vec<CreateAnswer> = Vec::new();
         let mut cred_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut cred_groups_sent: Vec<(Credential, PendingEdits)> = Vec::new();
+        let mut cred_refusals: Vec<(Credential, PendingEdits, String)> = Vec::new();
         for job in cred_jobs {
             if stop.is_some() {
                 break;
@@ -1695,42 +1910,45 @@ impl Core {
                     let mut groups = PendingEdits::default();
                     let calls = [
                         (
-                            "PUT",
-                            format!("{CREDENTIALS_ROUTE}/{}", server_id),
-                            plan.put,
-                        ),
-                        (
-                            "POST",
+                            sync::EditRequest::Rotate,
                             format!("{CREDENTIALS_ROUTE}/{}/rotate", server_id),
                             plan.rotate,
+                            PendingEdits {
+                                totp: true,
+                                ..PendingEdits::default()
+                            },
+                        ),
+                        (
+                            sync::EditRequest::Put,
+                            format!("{CREDENTIALS_ROUTE}/{}", server_id),
+                            plan.put,
+                            plan.put_groups,
                         ),
                     ];
-                    for (method, path, body) in calls {
+                    for (request, path, body, sending) in calls {
                         if stop.is_some() {
                             break;
                         }
                         let Some(body) = body else { continue };
-                        match api_send_json(
-                            &client,
-                            &server,
-                            method,
-                            &path,
-                            &token,
-                            Some(&body),
-                            &tp,
-                        ) {
-                            Ok(_) => {
-                                if method == "PUT" {
-                                    groups.identity = plan.put_groups.identity;
-                                    groups.folders = plan.put_groups.folders;
-                                } else {
-                                    groups.totp = true;
-                                }
+                        match send_edit(&client, &server, request, &path, &token, &body, &tp) {
+                            EditAnswer::Applied => {
+                                groups.identity |= sending.identity;
+                                groups.folders |= sending.folders;
+                                groups.totp |= sending.totp;
                                 report.pushed += 1;
                             }
-                            Err(e) => {
-                                stop =
-                                    self.run_failure(&op, &mut report, e, Some("cred_push_failed"))?
+                            EditAnswer::Refused(refused, code) => {
+                                cred_refusals.push((sent.as_ref().clone(), refused, code));
+                                break;
+                            }
+                            EditAnswer::Failed(e) => {
+                                stop = self.run_failure(
+                                    &op,
+                                    &mut report,
+                                    e,
+                                    Some("cred_push_failed"),
+                                )?;
+                                break;
                             }
                         }
                     }
@@ -1795,15 +2013,23 @@ impl Core {
                     sync::clear_sent_groups(c, &sent, &groups);
                 }
             }
+            for (sent, groups, code) in cred_refusals {
+                if let Some(c) = v
+                    .data_mut()
+                    .credentials
+                    .iter_mut()
+                    .find(|c| c.id == sent.id && !c.deleted)
+                {
+                    sync::reject_sent_groups(c, &sent, &groups, &code);
+                }
+            }
             if let Some(me) = me {
                 if let Some(lang) = me.get("language").and_then(|l| l.as_str()) {
                     if !lang.is_empty() {
                         v.set_linked_language(lang.to_string());
                     }
                 }
-                if let Some(field) = me.get("plan_max_credentials") {
-                    v.set_plan_max_credentials(field.as_i64());
-                }
+                remember_quota(&mut v, &me);
                 let id_was_known = known_user_id(v.linked_user_id()).is_some();
                 remember_user_id(&mut v, &me);
                 let learned_id = known_user_id(v.linked_user_id()).map(String::from);
@@ -1834,6 +2060,22 @@ impl Core {
         Ok(report)
     }
 
+    fn authed_call<'a>(
+        &'a self,
+        http: &'a dyn Http,
+        state: &mut State,
+    ) -> Result<AuthedCall<'a>, CoreError> {
+        let (server, token) = link_snapshot(state)?;
+        let tp = self.sealed_transport(state)?;
+        mark_server_contact(state);
+        Ok(AuthedCall {
+            op: Operation::new(self, http, state),
+            server,
+            token,
+            tp,
+        })
+    }
+
     fn authed_api(
         &self,
         http: &dyn Http,
@@ -1842,13 +2084,24 @@ impl Core {
         body: Option<&serde_json::Value>,
         answered: impl FnOnce(&mut State, &serde_json::Value),
     ) -> Result<serde_json::Value, CoreError> {
-        let (op, server, token, tp) = {
-            let mut state = self.lock_state()?;
-            let (server, token) = link_snapshot(&state)?;
-            let tp = self.sealed_transport(&mut state)?;
-            mark_server_contact(&mut state);
-            (Operation::new(self, http, &state), server, token, tp)
-        };
+        let call = self.authed_call(http, &mut *self.lock_state()?)?;
+        self.send_authed(call, method, path, body, answered)
+    }
+
+    fn send_authed(
+        &self,
+        call: AuthedCall,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        answered: impl FnOnce(&mut State, &serde_json::Value),
+    ) -> Result<serde_json::Value, CoreError> {
+        let AuthedCall {
+            op,
+            server,
+            token,
+            mut tp,
+        } = call;
         let client = self.api_client(&op, false);
         match send_api_once(&client, &server, method, path, &token, body, &tp) {
             Ok(v) => {
@@ -1860,6 +2113,10 @@ impl Core {
             Err(ApiErr::Detail(code)) => {
                 net_observe(&mut *op.current_state()?, true);
                 Err(code.into())
+            }
+            Err(ApiErr::Suspended(code)) => {
+                net_observe(&mut *op.current_state()?, true);
+                Err(self.suspended_code(&op, code))
             }
             Err(ApiErr::Network) => {
                 net_observe(&mut *op.current_state()?, false);
@@ -1877,6 +2134,9 @@ impl Core {
                     token: new_token,
                     server_public_key,
                 } => {
+                    if let Some(key) = &server_public_key {
+                        tp.server_public_key = key.clone();
+                    }
                     self.persist_refresh(&op, new_token.clone(), server_public_key)?;
                     match send_api_once(&client, &server, method, path, &new_token, body, &tp) {
                         Ok(v) => {
@@ -1888,6 +2148,7 @@ impl Core {
                             Err(code.into())
                         }
                         Err(ApiErr::Unlinked) => Err(self.unlinked_code(&op)),
+                        Err(ApiErr::Suspended(code)) => Err(self.suspended_code(&op, code)),
                         Err(ApiErr::RelinkRequired) => {
                             Err(require_relink(&mut *op.current_state()?).into())
                         }
@@ -1899,6 +2160,7 @@ impl Core {
                     }
                 }
                 RefreshOutcome::Unlinked => Err(self.unlinked_code(&op)),
+                RefreshOutcome::Suspended(code) => Err(self.suspended_code(&op, code)),
                 RefreshOutcome::Refused => {
                     op.current_state()?.needs_reauth = true;
                     Err("reauth_required".into())
@@ -1936,7 +2198,7 @@ impl Core {
             return false;
         }
         let res = self.authed_api(http, "GET", ME_ROUTE, None, |state, me| {
-            remember_me(state, me, false)
+            remember_me(state, me)
         });
         let reachable = match &res {
             Err(e) if [CANCELLED_ERR, SKIPPED_ERR, LINK_IN_PROGRESS_ERR].contains(&e.code()) => {
@@ -1956,7 +2218,7 @@ impl Core {
 
     pub fn account_info(&self, http: &dyn Http) -> Result<String, CoreError> {
         let me = self.authed_api(http, "GET", ME_ROUTE, None, |state, me| {
-            remember_me(state, me, true)
+            remember_me(state, me)
         })?;
         Ok(me.to_string())
     }
@@ -1997,6 +2259,70 @@ impl Core {
         self.authed_api(http, "PATCH", &path, Some(&body), |_, _| {})
             .map(|v| v.to_string())
     }
+
+    pub fn devices_list(&self, http: &dyn Http) -> Result<Vec<DeviceDto>, CoreError> {
+        let kind = self.host.client;
+        let mut listed = None;
+        self.authed_api(http, "GET", kind.devices_route(), None, |state, answer| {
+            listed = self.remember_devices(state, answer);
+        })?;
+        listed.ok_or_else(|| "request_failed".into())
+    }
+
+    fn remember_devices(
+        &self,
+        state: &mut State,
+        answer: &serde_json::Value,
+    ) -> Option<Vec<DeviceDto>> {
+        let rows = Vec::<DeviceRow>::deserialize(answer).ok()?;
+        let this_install_id = self.resolve_install(state).ok()?.install_id;
+        let devices: Vec<DeviceDto> = rows
+            .into_iter()
+            .map(|row| row.into_dto(self.host.client, &this_install_id))
+            .collect();
+        state.own_device_row = Some(OwnDeviceRow {
+            link_epoch: state.link_epoch,
+            id: devices
+                .iter()
+                .find(|d| d.is_this_device)
+                .and_then(|d| Uuid::parse_str(&d.id).ok()),
+        });
+        Some(devices)
+    }
+
+    fn listed_own_row(state: &State) -> Option<Option<Uuid>> {
+        state
+            .own_device_row
+            .filter(|row| row.link_epoch == state.link_epoch)
+            .map(|row| row.id)
+    }
+
+    fn revoke_call<'a>(
+        &'a self,
+        http: &'a dyn Http,
+        id: Uuid,
+    ) -> Result<AuthedCall<'a>, CoreError> {
+        let mut state = self.lock_state()?;
+        let own = Self::listed_own_row(&state).ok_or(SKIPPED_ERR)?;
+        if own == Some(id) {
+            return Err(DEVICE_IS_THIS_DEVICE_ERR.into());
+        }
+        self.authed_call(http, &mut state)
+    }
+
+    pub fn device_revoke(&self, http: &dyn Http, id: String) -> Result<(), CoreError> {
+        let id = parse_id(&id)?;
+        if Self::listed_own_row(&*self.lock_state()?).is_none() {
+            self.devices_list(http)?;
+        }
+        let call = self.revoke_call(http, id)?;
+        let kind = self.host.client;
+        let path = kind.device_route(&id.to_string());
+        match self.send_authed(call, "DELETE", &path, None, |_, _| {}) {
+            Err(e) if e.code() == kind.device_not_found_code() => Err(DEVICE_NOT_FOUND_ERR.into()),
+            answer => answer.map(drop),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2019,7 +2345,7 @@ mod tests {
         NONCE_HEADER, SEALED_V1, TRANSPORT_HEADER,
     };
     use crate::vault::OrgCollection;
-    use crate::vault::{save_faults, CreateState, SaveStep, SavedFile};
+    use crate::vault::{save_faults, SaveStep, SavedFile};
 
     const SERVER: &str = "https://shesh.example.test";
 
@@ -2275,6 +2601,7 @@ mod tests {
             server_revision: Some(1),
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         }
     }
 
@@ -2485,14 +2812,9 @@ mod tests {
         let account = linked(ClientKind::Desktop);
         let http = FakeHttp::answering(|_| Err(HttpError::Unreachable));
 
-        let outcome = account.core.link_disconnect(&http).unwrap();
+        let outcome = disconnect_now(&account.core, &http).unwrap();
 
-        assert_eq!(
-            outcome,
-            LinkDisconnectedDto {
-                server_unreachable: true
-            }
-        );
+        assert_eq!(outcome, disconnected(true));
         assert!(!account.core.link_status().unwrap().linked);
     }
 
@@ -2506,24 +2828,28 @@ mod tests {
             let core = Arc::clone(&account.core);
             let http = FakeHttp::answering(move |req| {
                 lock_is_free(&core);
+                let path = path_of(req);
+                if path == kind.sync_route() {
+                    return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
+                }
+                if path == ME_ROUTE {
+                    return Ok(wire.sealed(req, 200, &json!({})));
+                }
                 match req.method.as_str() {
                     "GET" => Ok(wire.sealed(req, 200, &rows)),
                     _ => Ok(plain(200, "")),
                 }
             });
 
-            let outcome = account.core.link_disconnect(&http).unwrap();
+            let outcome = disconnect_now(&account.core, &http).unwrap();
 
-            assert_eq!(
-                outcome,
-                LinkDisconnectedDto {
-                    server_unreachable: false
-                }
-            );
+            assert_eq!(outcome, disconnected(false));
             assert!(!account.core.link_status().unwrap().linked);
             assert_eq!(
                 http.sent().iter().map(line).collect::<Vec<_>>(),
                 vec![
+                    format!("GET {}", kind.sync_route()),
+                    format!("GET {ME_ROUTE}"),
                     format!("GET {}", kind.devices_route()),
                     format!("DELETE {}", kind.device_route(&own_row)),
                 ]
@@ -2541,14 +2867,9 @@ mod tests {
         .unwrap();
         let http = FakeHttp::answering(|_| Ok(plain(200, "")));
 
-        let outcome = core.link_disconnect(&http).unwrap();
+        let outcome = disconnect_now(&core, &http).unwrap();
 
-        assert_eq!(
-            outcome,
-            LinkDisconnectedDto {
-                server_unreachable: true
-            }
-        );
+        assert_eq!(outcome, disconnected(true));
         assert!(!core.link_status().unwrap().linked);
         assert!(http.sent().is_empty());
     }
@@ -2558,7 +2879,7 @@ mod tests {
         let account = linked(ClientKind::Desktop);
         let http = FakeHttp::answering(|_| Err(HttpError::Cancelled));
 
-        assert_eq!(code(account.core.link_disconnect(&http)), "cancelled");
+        assert_eq!(code(disconnect_now(&account.core, &http)), "cancelled");
         assert!(account.core.link_status().unwrap().linked);
     }
 
@@ -2578,11 +2899,11 @@ mod tests {
         let http = FakeHttp::answering(|_| Ok(plain(200, "")));
 
         assert_eq!(
-            code(account.core.link_disconnect(&http)),
+            code(disconnect_now(&account.core, &http)),
             "account_link_required_by_org"
         );
         assert!(account.core.link_status().unwrap().linked);
-        assert!(http.sent().is_empty());
+        assert!(http.sent().iter().all(|req| req.method == "GET"));
     }
 
     #[test]
@@ -2946,20 +3267,26 @@ mod tests {
 
     #[test]
     fn a_denial_whose_save_failed_is_applied_and_held_until_a_save_succeeds() {
-        let account = linked(ClientKind::Desktop);
-        org_member(&account, &random_id());
-        let http = FakeHttp::answering(|_| {
-            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
-            Ok(plain(403, r#"{"detail":"account_suspended"}"#))
-        });
+        for suspension in SUSPENSIONS {
+            for server_check in [false, true] {
+                let (account, server) = org_linked(true);
+                synced(&account, server.granting_checked(&account, server_check));
+                let wire = account.wire.clone();
+                let http = FakeHttp::answering(move |req| {
+                    save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                    Ok(wire.sealed(req, 403, &json!({ "detail": suspension })))
+                });
 
-        assert_eq!(code(account.core.sync_now(&http, false)), "io_error");
+                assert_eq!(code(account.core.sync_now(&http, true)), "io_error");
 
-        held_across_a_lock_until_a_save_succeeds(&account, |core| {
-            with_vault(core, |v| {
-                v.server_denied() && v.org_collections().is_empty()
-            }) && !holds_shared_codes(core)
-        });
+                held_across_a_lock_until_a_save_succeeds(&account, |core| {
+                    with_vault(core, |v| {
+                        v.server_denied() && v.org_collections().is_empty()
+                    }) && !holds_shared_codes(core)
+                        && core.list_data().unwrap().credentials.is_empty()
+                });
+            }
+        }
     }
 
     #[test]
@@ -3038,6 +3365,22 @@ mod tests {
             Ok(((), true))
         })
         .unwrap();
+    }
+
+    fn disconnect_now(core: &Core, http: &dyn Http) -> Result<DisconnectOutcome, CoreError> {
+        let preview = core.disconnect_preview()?;
+        core.disconnect(http, preview)
+    }
+
+    fn disconnected(server_unreachable: bool) -> DisconnectOutcome {
+        DisconnectOutcome::Disconnected { server_unreachable }
+    }
+
+    fn unlink_here(core: &Core) {
+        let mut state = core.lock_state().unwrap();
+        let mut next = state.vault.as_ref().unwrap().clone();
+        Restriction::Unlinked.apply(&mut next, now_unix() as i64);
+        commit_restricted(&mut state, Restriction::Unlinked, next).unwrap();
     }
 
     fn link_again(core: &Core) {
@@ -3232,7 +3575,7 @@ mod tests {
         assert!(account.core.pending_link().unwrap().is_some());
 
         let down = FakeHttp::answering(|_| Err(HttpError::Unreachable));
-        account.core.link_disconnect(&down).unwrap();
+        disconnect_now(&account.core, &down).unwrap();
 
         assert_eq!(account.core.pending_link().unwrap(), None);
         relock(&account.core, &account.password);
@@ -3247,8 +3590,7 @@ mod tests {
         let before = account.core.link_status().unwrap();
         let core = Arc::clone(&account.core);
         let http = FakeHttp::answering(move |_| {
-            let down = FakeHttp::answering(|_| Err(HttpError::Unreachable));
-            core.link_disconnect(&down).unwrap();
+            unlink_here(&core);
             link_again(&core);
             Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#))
         });
@@ -3384,7 +3726,7 @@ mod tests {
         );
         assert_eq!(code(info), "operation_skipped");
         assert_eq!(code(account.core.phones_list(&http)), "operation_skipped");
-        let disconnect = account.core.link_disconnect(&http);
+        let disconnect = disconnect_now(&account.core, &http);
         assert!(account.core.link_status().unwrap().linked);
         assert_eq!(code(disconnect), "operation_skipped");
     }
@@ -3466,7 +3808,7 @@ mod tests {
         let http = FakeHttp::answering(|_| Err(HttpError::Unreachable));
 
         save_faults::fail_once_at(SavedFile::Vault, SaveStep::SyncDir);
-        assert_eq!(code(account.core.link_disconnect(&http)), "io_error");
+        assert_eq!(code(disconnect_now(&account.core, &http)), "io_error");
 
         let status = account.core.link_status().unwrap();
         assert!(!status.linked && !status.needs_reauth);
@@ -3484,12 +3826,14 @@ mod tests {
                 Ok(((), true))
             })
             .unwrap();
-        let http = FakeHttp::answering(|_| {
-            save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+        let http = FakeHttp::answering(|req| {
+            if path_of(req) == ClientKind::Desktop.sync_route() {
+                save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+            }
             Err(HttpError::Unreachable)
         });
 
-        assert_eq!(code(account.core.link_disconnect(&http)), "io_error");
+        assert_eq!(code(disconnect_now(&account.core, &http)), "io_error");
 
         assert_eq!(labels(&account.core), ["Local"]);
         assert_eq!(account.core.update_base(), DEFAULT_SERVER_URL);
@@ -3786,50 +4130,6 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_account_loses_its_organization_codes_only_when_the_policy_asks_for_a_check() {
-        for fail_closed in [false, true] {
-            let account = linked(ClientKind::Desktop);
-            add_local(&account.core, "Own");
-            account
-                .core
-                .edit(|v| {
-                    v.add_credential(credential("Shared", Some(random_id()), true));
-                    v.data_mut().org_collections.push(OrgCollection {
-                        id: random_id(),
-                        name: "Team".into(),
-                    });
-                    v.set_client_policy(fail_closed.then_some(StoredClientPolicy {
-                        payload: None,
-                        fail_closed: true,
-                    }));
-                    Ok(((), true))
-                })
-                .unwrap();
-            let http = FakeHttp::answering(|_| Ok(plain(403, r#"{"detail":"account_suspended"}"#)));
-
-            let report = account.core.sync_now(&http, false).unwrap();
-
-            assert_eq!(report.errors, ["account_access_denied"]);
-            let state = account.core.lock_state().unwrap();
-            let v = state.vault.as_ref().unwrap();
-            let left: Vec<&str> = v
-                .list_credentials()
-                .iter()
-                .map(|c| c.label.as_str())
-                .collect();
-            if fail_closed {
-                assert!(v.server_denied());
-                assert_eq!(left, ["Own"]);
-                assert!(v.org_collections().is_empty());
-            } else {
-                assert!(!v.server_denied());
-                assert_eq!(left.len(), 2);
-                assert_eq!(v.org_collections().len(), 1);
-            }
-        }
-    }
-
-    #[test]
     fn answers_that_stop_a_run_before_the_merge_say_why() {
         for (answer, expected, reauth) in [
             (
@@ -4050,6 +4350,291 @@ mod tests {
         }
     }
 
+    fn listed_without_this_device(core: &Core) {
+        let mut state = core.lock_state().unwrap();
+        state.own_device_row = Some(OwnDeviceRow {
+            link_epoch: state.link_epoch,
+            id: None,
+        });
+    }
+
+    struct DeviceRows {
+        own: String,
+        other: String,
+        bare: String,
+        answer: Value,
+    }
+
+    fn device_rows(wire: &Wire) -> DeviceRows {
+        let name_field = match wire.kind {
+            ClientKind::Desktop => "hostname",
+            ClientKind::Android => "device_model",
+        };
+        let (own, other, bare) = (random_id(), random_id(), random_id());
+        let mut second = json!({
+            "id": other,
+            "install_id": random_id(),
+            "os_version": "Test OS 2",
+            "app_version": "2.0.0",
+            "last_ip": "192.0.2.10",
+            "last_country": "ZZ",
+            "last_isp": "Example ISP",
+            "linked_at": "2026-12-01T10:00:00Z",
+            "last_seen": "2026-12-18T09:30:00Z",
+        });
+        second[name_field] = json!("Second device");
+        let mut this = json!({
+            "id": own,
+            "install_id": wire.install_id,
+            "app_version": "1.0.0",
+            "last_seen": "2026-12-17T08:00:00Z",
+        });
+        this[name_field] = json!("This device");
+        let answer = json!([
+            second,
+            this,
+            { "id": bare, "install_id": random_id(), "last_seen": null },
+        ]);
+        DeviceRows {
+            own,
+            other,
+            bare,
+            answer,
+        }
+    }
+
+    fn devices_server(wire: &Wire, rows: &Value, deleted: (u16, Value)) -> FakeHttp {
+        let wire = wire.clone();
+        let rows = rows.clone();
+        FakeHttp::answering(move |req| {
+            Ok(match req.method.as_str() {
+                "GET" => wire.sealed(req, 200, &rows),
+                _ => wire.sealed(req, deleted.0, &deleted.1),
+            })
+        })
+    }
+
+    fn revoke_answer() -> (u16, Value) {
+        (200, json!({ "message": "Device revoked", "remaining": 2 }))
+    }
+
+    #[test]
+    fn the_devices_list_reads_each_kinds_rows_in_the_servers_order() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            let rows = device_rows(&account.wire);
+            let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+
+            let devices = account.core.devices_list(&http).unwrap();
+
+            assert_eq!(
+                devices,
+                vec![
+                    DeviceDto {
+                        id: rows.other,
+                        name: Some("Second device".into()),
+                        app_version: Some("2.0.0".into()),
+                        last_seen_at: Some("2026-12-18T09:30:00Z".into()),
+                        is_this_device: false,
+                    },
+                    DeviceDto {
+                        id: rows.own,
+                        name: Some("This device".into()),
+                        app_version: Some("1.0.0".into()),
+                        last_seen_at: Some("2026-12-17T08:00:00Z".into()),
+                        is_this_device: true,
+                    },
+                    DeviceDto {
+                        id: rows.bare,
+                        name: None,
+                        app_version: None,
+                        last_seen_at: None,
+                        is_this_device: false,
+                    },
+                ],
+                "{kind:?}"
+            );
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                [format!("GET {}", kind.devices_route())],
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_devices_answer_that_is_not_a_list_of_rows_fails() {
+        let account = linked(ClientKind::Android);
+        let http = devices_server(
+            &account.wire,
+            &json!([{ "install_id": random_id() }]),
+            revoke_answer(),
+        );
+
+        assert_eq!(code(account.core.devices_list(&http)), "request_failed");
+    }
+
+    #[test]
+    fn a_revoke_deletes_the_row_on_each_kinds_route() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            let rows = device_rows(&account.wire);
+            let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+            account.core.devices_list(&http).unwrap();
+
+            account
+                .core
+                .device_revoke(&http, rows.other.clone())
+                .unwrap();
+
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                [
+                    format!("GET {}", kind.devices_route()),
+                    format!("DELETE {}", kind.device_route(&rows.other)),
+                ],
+                "{kind:?}"
+            );
+            assert_eq!(
+                kind.device_route(&rows.other),
+                format!("{}/{}", kind.devices_route(), rows.other)
+            );
+        }
+    }
+
+    #[test]
+    fn a_revoke_of_this_device_is_refused_without_a_request() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            let rows = device_rows(&account.wire);
+            let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+            account.core.devices_list(&http).unwrap();
+
+            for id in [rows.own.clone(), rows.own.to_uppercase()] {
+                assert_eq!(
+                    code(account.core.device_revoke(&http, id)),
+                    "device_is_this_device",
+                    "{kind:?}"
+                );
+            }
+            assert_eq!(
+                code(account.core.device_revoke(&http, "row-1".into())),
+                "not_found"
+            );
+            assert_eq!(http.sent().len(), 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_revoke_before_any_list_reads_the_list_and_never_deletes_this_device() {
+        let account = linked(ClientKind::Android);
+        let rows = device_rows(&account.wire);
+        let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+
+        assert_eq!(
+            code(account.core.device_revoke(&http, rows.own.clone())),
+            "device_is_this_device"
+        );
+
+        assert_eq!(
+            http.sent().iter().map(line).collect::<Vec<_>>(),
+            [format!("GET {}", ClientKind::Android.devices_route())]
+        );
+    }
+
+    #[test]
+    fn a_list_from_before_a_new_link_does_not_name_this_device() {
+        let account = linked(ClientKind::Desktop);
+        let rows = device_rows(&account.wire);
+        let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+        account.core.devices_list(&http).unwrap();
+        account.core.lock_state().unwrap().bump_link_epoch();
+
+        assert_eq!(
+            code(account.core.device_revoke(&http, rows.own.clone())),
+            "device_is_this_device"
+        );
+
+        assert_eq!(
+            http.sent().iter().map(line).collect::<Vec<_>>(),
+            [
+                format!("GET {}", ClientKind::Desktop.devices_route()),
+                format!("GET {}", ClientKind::Desktop.devices_route()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_changed_after_the_list_sends_no_revoke() {
+        let account = linked(ClientKind::Desktop);
+        let rows = device_rows(&account.wire);
+        let http = devices_server(&account.wire, &rows.answer, revoke_answer());
+        let other = Uuid::parse_str(&rows.other).unwrap();
+        let revoke_path = ClientKind::Desktop.device_route(&rows.other);
+
+        account.core.devices_list(&http).unwrap();
+        account.core.lock_state().unwrap().bump_link_epoch();
+        assert_eq!(
+            account.core.revoke_call(&http, other).err(),
+            Some(SKIPPED_ERR.into())
+        );
+
+        account.core.devices_list(&http).unwrap();
+        let call = account.core.revoke_call(&http, other).unwrap();
+        account.core.lock_state().unwrap().bump_link_epoch();
+        assert_eq!(
+            code(
+                account
+                    .core
+                    .send_authed(call, "DELETE", &revoke_path, None, |_, _| {})
+            ),
+            SKIPPED_ERR
+        );
+
+        assert!(!revoked(&http));
+    }
+
+    #[test]
+    fn a_revoke_of_a_row_the_server_does_not_know_is_device_not_found() {
+        for kind in [ClientKind::Desktop, ClientKind::Android] {
+            let account = linked(kind);
+            let rows = device_rows(&account.wire);
+            let missing = (404, json!({ "detail": kind.device_not_found_code() }));
+            let http = devices_server(&account.wire, &rows.answer, missing);
+
+            assert_eq!(
+                code(account.core.device_revoke(&http, random_id())),
+                "device_not_found",
+                "{kind:?}"
+            );
+            assert_eq!(http.sent().len(), 2, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn device_calls_answered_unlinked_wipe_the_account_like_any_account_call() {
+        for call in [AccountCall::Devices, AccountCall::DeviceRevoke] {
+            for kind in [ClientKind::Desktop, ClientKind::Android] {
+                let account = linked(kind);
+                let wire = account.wire.clone();
+                let http = FakeHttp::answering(move |req| {
+                    Ok(wire.sealed(req, 401, &json!({ "detail": kind.unlinked_code() })))
+                });
+
+                assert_eq!(
+                    code(call.run(&account.core, &http)),
+                    kind.unlinked_code(),
+                    "{call:?} {kind:?}"
+                );
+
+                assert!(account.core.take_account_unlinked().unwrap().is_some());
+                assert!(!account.core.link_status().unwrap().linked);
+                assert_eq!(code(call.run(&account.core, &http)), "not_linked");
+                assert_eq!(http.sent().len(), 1, "{call:?} {kind:?}");
+            }
+        }
+    }
+
     #[test]
     fn the_heartbeat_reads_the_account_only_after_a_quiet_gap() {
         let account = linked(ClientKind::Desktop);
@@ -4099,6 +4684,7 @@ mod tests {
         assert_eq!(
             keys(serde_json::to_value(core.link_status().unwrap()).unwrap()),
             [
+                "credential_room",
                 "credentials_used",
                 "email",
                 "language",
@@ -4134,12 +4720,12 @@ mod tests {
         );
         assert_eq!(
             keys(
-                serde_json::to_value(LinkDisconnectedDto {
+                serde_json::to_value(DisconnectOutcome::Disconnected {
                     server_unreachable: false
                 })
                 .unwrap()
             ),
-            ["server_unreachable"]
+            ["outcome", "server_unreachable"]
         );
         assert_eq!(
             keys(
@@ -4662,6 +5248,7 @@ mod tests {
         id_from: IdFrom,
         check_answer: Option<Answer>,
         new_me_answer: Option<Answer>,
+        me_fields: Value,
     }
 
     impl LinkServer {
@@ -4674,6 +5261,7 @@ mod tests {
                 id_from,
                 check_answer: None,
                 new_me_answer: None,
+                me_fields: json!({}),
             }
         }
 
@@ -4720,10 +5308,13 @@ mod tests {
                     if let Some(answer) = &self.new_me_answer {
                         return answer.clone();
                     }
-                    let me = match reported(IdFrom::Me) {
+                    let mut me = match reported(IdFrom::Me) {
                         Some(user) => json!({ "id": user }),
                         None => json!({}),
                     };
+                    for (field, value) in self.me_fields.as_object().unwrap() {
+                        me[field] = value.clone();
+                    }
                     return Ok(wire.sealed(req, 200, &me));
                 }
                 panic!("unexpected {}", line(req));
@@ -5135,6 +5726,14 @@ mod tests {
             (Err(HttpError::Unreachable), NETWORK_ERR),
             (Ok(plain(503, "{}")), "request_failed"),
             (Ok(plain(401, "{}")), "request_failed"),
+            (
+                Ok(plain(403, r#"{"detail":"account_suspended"}"#)),
+                "account_suspended",
+            ),
+            (
+                Ok(plain(403, r#"{"detail":"organization_suspended"}"#)),
+                "organization_suspended",
+            ),
         ] {
             let account = linked(ClientKind::Desktop);
             with_two_codes(&account);
@@ -5149,6 +5748,7 @@ mod tests {
             assert!(account.core.pending_link().unwrap().is_some());
             assert_eq!(link_fields(&account.core), before);
             assert_eq!(labels(&account.core), ["Local", "Synced"]);
+            assert!(!with_vault(&account.core, |v| v.server_denied()));
         }
 
         let account = linked(ClientKind::Desktop);
@@ -5293,6 +5893,18 @@ mod tests {
 
         fn granting(&self, account: &Linked) -> Value {
             self.answer(account, "active", Some(&self.org_id))
+        }
+
+        fn granting_checked(&self, account: &Linked, server_check: bool) -> Value {
+            let mut body = self.granting(account);
+            if server_check {
+                body["policy"] = self.policy_for(
+                    &account.user_id,
+                    &self.org_id,
+                    json!({ "require_server_check": true, "offline_grace_hours": 1 }),
+                );
+            }
+            body
         }
 
         fn without_a_policy(&self, account: &Linked) -> Value {
@@ -5659,43 +6271,6 @@ mod tests {
                 v.client_policy().is_some_and(|p| p.fail_closed)
             }));
             assert!(!shared_visible(&account.core), "names org: {names_org}");
-        }
-    }
-
-    #[test]
-    fn an_export_while_the_codes_are_locked_leaves_out_the_shared_codes() {
-        for names_org in SERVER_NAMES_THE_ORG {
-            let (account, server) = org_linked(names_org);
-            let mut answer = server.granting(&account);
-            answer["policy"] = server.policy_for(
-                &account.user_id,
-                &server.org_id,
-                json!({ "require_server_check": true, "offline_grace_hours": 1 }),
-            );
-            synced(&account, answer);
-            let export = || {
-                let export = account
-                    .core
-                    .vault_export(
-                        Reauth::Password(account.password.clone()),
-                        "json".into(),
-                        None,
-                    )
-                    .unwrap();
-                let text = String::from_utf8(export.content).unwrap();
-                (export.count, text.contains("Shared"), text.contains("Own"))
-            };
-            assert_eq!(export(), (2, true, true));
-
-            account
-                .core
-                .edit(|v| {
-                    v.set_last_server_check(now_unix() as i64 - 2 * 3600);
-                    Ok(((), true))
-                })
-                .unwrap();
-
-            assert_eq!(export(), (1, false, true), "names org: {names_org}");
         }
     }
 
@@ -6292,5 +6867,1657 @@ mod tests {
             stored(&core, &kept).unwrap().create_state(),
             CreateState::SentUnknown { .. }
         ));
+    }
+
+    const SUSPENSIONS: [&str; 2] = ["account_suspended", "organization_suspended"];
+
+    #[derive(Clone, Copy, Debug)]
+    enum AccountCall {
+        Sync,
+        Account,
+        Phones,
+        Devices,
+        DeviceRevoke,
+    }
+
+    impl AccountCall {
+        const ALL: [AccountCall; 5] = [
+            AccountCall::Sync,
+            AccountCall::Account,
+            AccountCall::Phones,
+            AccountCall::Devices,
+            AccountCall::DeviceRevoke,
+        ];
+
+        fn run(self, core: &Core, http: &FakeHttp) -> Result<(), CoreError> {
+            match self {
+                AccountCall::Sync => core.sync_now(http, true).map(drop),
+                AccountCall::Account => core.account_info(http).map(drop),
+                AccountCall::Phones => core.phones_list(http).map(drop),
+                AccountCall::Devices => core.devices_list(http).map(drop),
+                AccountCall::DeviceRevoke => {
+                    listed_without_this_device(core);
+                    core.device_revoke(http, random_id())
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SuspendedAt {
+        FirstAnswer,
+        Refresh,
+        RetryAfterRefresh,
+    }
+
+    fn suspending(wire: &Wire, suspension: &'static str, at: SuspendedAt) -> FakeHttp {
+        let wire = wire.clone();
+        let fresh = random_id();
+        FakeHttp::answering(move |req| {
+            let refusal = wire.sealed(req, 403, &json!({ "detail": suspension }));
+            let refresh = path_of(req) == wire.kind.link_refresh_route();
+            let with_fresh =
+                req.header("Authorization") == Some(format!("Bearer {fresh}").as_str());
+            Ok(match at {
+                SuspendedAt::FirstAnswer => refusal,
+                SuspendedAt::Refresh if refresh => refusal,
+                SuspendedAt::RetryAfterRefresh if refresh => {
+                    wire.sealed(req, 200, &json!({ "access_token": fresh }))
+                }
+                SuspendedAt::RetryAfterRefresh if with_fresh => refusal,
+                _ => plain(401, r#"{"detail":"invalid_token"}"#),
+            })
+        })
+    }
+
+    fn local_id(core: &Core, label: &str) -> String {
+        with_vault(core, |v| {
+            v.list_credentials()
+                .iter()
+                .find(|c| c.label == label)
+                .map(|c| c.id.to_string())
+                .unwrap()
+        })
+    }
+
+    fn assert_denied_and_locked(account: &Linked, own: &str, context: &str) {
+        let core = &account.core;
+        assert!(
+            with_vault(core, |v| v.server_denied()
+                && v.org_collections().is_empty()
+                && v.get_credential(parse_id(own).unwrap()).is_some()),
+            "{context}"
+        );
+        assert!(!holds_shared_codes(core), "{context}");
+        let data = core.list_data().unwrap();
+        assert!(
+            data.credentials.is_empty() && data.collections.is_empty(),
+            "{context}"
+        );
+        assert!(core.codes_now().unwrap().is_empty(), "{context}");
+        assert!(core.policy_status().unwrap().codes_locked, "{context}");
+        assert_eq!(
+            code(core.code_for(own.to_string(), now_unix())),
+            crate::core::CODES_LOCKED_ERR,
+            "{context}"
+        );
+        assert_eq!(
+            code(
+                core.credential_reveal(own.to_string(), Reauth::Password(account.password.clone()))
+            ),
+            crate::core::CODES_LOCKED_ERR,
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn a_suspension_answered_to_any_account_call_denies_and_locks_every_code() {
+        for suspension in SUSPENSIONS {
+            for server_check in [false, true] {
+                let (account, server) = org_linked(true);
+                let own = local_id(&account.core, "Own");
+                for call in AccountCall::ALL {
+                    for at in [
+                        SuspendedAt::FirstAnswer,
+                        SuspendedAt::Refresh,
+                        SuspendedAt::RetryAfterRefresh,
+                    ] {
+                        let context =
+                            format!("{suspension}, check {server_check}, {call:?}, {at:?}");
+                        synced(&account, server.granting_checked(&account, server_check));
+                        assert!(shared_visible(&account.core), "{context}");
+                        let http = suspending(&account.wire, suspension, at);
+
+                        assert_eq!(
+                            code(call.run(&account.core, &http)),
+                            suspension,
+                            "{context}"
+                        );
+
+                        assert_denied_and_locked(&account, &own, &context);
+                        assert!(!needs_reauth(&account.core), "{context}");
+                        assert!(account.core.link_status().unwrap().linked, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_suspension_in_the_middle_of_a_run_stops_it_and_denies() {
+        for suspension in SUSPENSIONS {
+            let (account, server) = org_linked(true);
+            synced(&account, server.granting(&account));
+            let own = local_id(&account.core, "Own");
+            add_local(&account.core, "Unsent");
+            let wire = account.wire.clone();
+            let answer = server.granting(&account);
+            let http = FakeHttp::answering(move |req| {
+                if path_of(req) == wire.kind.sync_route() {
+                    return Ok(wire.sealed(req, 200, &answer));
+                }
+                Ok(wire.sealed(req, 403, &json!({ "detail": suspension })))
+            });
+
+            assert_eq!(code(account.core.sync_now(&http, true)), suspension);
+
+            assert_eq!(
+                http.sent().iter().map(line).collect::<Vec<_>>(),
+                [
+                    "GET /api/v1/desktop/sync".to_string(),
+                    format!("POST {CREDENTIALS_ROUTE}"),
+                ]
+            );
+            assert_denied_and_locked(&account, &own, suspension);
+        }
+    }
+
+    #[test]
+    fn an_operation_that_started_before_a_suspension_is_skipped() {
+        for server_check in [false, true] {
+            let (account, server) = org_linked(true);
+            synced(&account, server.granting_checked(&account, server_check));
+            let own = local_id(&account.core, "Own");
+            let wire = account.wire.clone();
+            let core = Arc::clone(&account.core);
+            let answer = server.granting_checked(&account, server_check);
+            let http = FakeHttp::answering(move |req| {
+                let suspend = suspending(&wire, "organization_suspended", SuspendedAt::FirstAnswer);
+                assert_eq!(code(core.phones_list(&suspend)), "organization_suspended");
+                Ok(wire.sealed(req, 200, &answer))
+            });
+
+            let report = account.core.sync_now(&http, true).unwrap();
+
+            assert!(report.skipped);
+            assert_eq!(http.sent().len(), 1);
+            assert_denied_and_locked(&account, &own, &format!("check {server_check}"));
+        }
+    }
+
+    #[test]
+    fn only_a_sync_that_started_after_a_suspension_lifts_it() {
+        for server_check in [false, true] {
+            let (account, server) = org_linked(true);
+            synced(&account, server.granting_checked(&account, server_check));
+            let own = local_id(&account.core, "Own");
+            let suspend = suspending(&account.wire, "account_suspended", SuspendedAt::FirstAnswer);
+            assert_eq!(
+                code(account.core.account_info(&suspend)),
+                "account_suspended"
+            );
+
+            let me = me_with(&account, json!({ "id": account.user_id }));
+            account.core.account_info(&me).unwrap();
+            assert_denied_and_locked(&account, &own, &format!("check {server_check}"));
+
+            synced(&account, server.granting_checked(&account, server_check));
+
+            assert!(!with_vault(&account.core, |v| v.server_denied()));
+            assert!(shared_visible(&account.core));
+            assert!(account.core.code_for(own, now_unix()).is_ok());
+            relock(&account.core, &account.password);
+            assert!(shared_visible(&account.core));
+        }
+    }
+
+    #[test]
+    fn a_relink_poll_answering_a_suspension_denies_the_link_it_would_replace() {
+        for suspension in SUSPENSIONS {
+            let (account, server) = org_linked(true);
+            synced(&account, server.granting(&account));
+            let own = local_id(&account.core, "Own");
+            start_link(&account.core, &random_id());
+            let http = FakeHttp::answering(move |_| {
+                Ok(plain(403, &json!({ "detail": suspension }).to_string()))
+            });
+
+            assert_eq!(code(account.core.link_poll(&http)), suspension);
+
+            assert_denied_and_locked(&account, &own, suspension);
+            assert!(account.core.link_status().unwrap().linked);
+        }
+    }
+
+    #[test]
+    fn a_first_link_whose_account_read_answers_a_suspension_ends_unlinked_and_locks_nothing() {
+        for suspension in SUSPENSIONS {
+            let (_dir, core) = unlocked(ClientKind::Desktop);
+            let own = add_local(&core, "Own");
+            let mut server = LinkServer::new(&core, None, IdFrom::Me);
+            server.new_me_answer =
+                Some(Ok(plain(403, &json!({ "detail": suspension }).to_string())));
+            let http = server.http();
+            core.link_start(&http, Some(SERVER.into())).unwrap();
+            assert!(core.link_poll(&http).unwrap().connected);
+
+            assert_eq!(code(core.link_finalize(&http)), suspension);
+
+            assert!(!core.link_status().unwrap().linked);
+            assert_eq!(core.pending_link().unwrap(), None);
+            assert!(!with_vault(&core, |v| v.server_denied()));
+            assert!(core.code_for(own, now_unix()).is_ok());
+            assert!(!core.policy_status().unwrap().codes_locked);
+        }
+    }
+
+    #[test]
+    fn a_first_link_poll_answering_a_suspension_locks_nothing() {
+        for suspension in SUSPENSIONS {
+            let (_dir, core) = unlocked(ClientKind::Desktop);
+            let own = add_local(&core, "Own");
+            start_link(&core, &random_id());
+            let http = FakeHttp::answering(move |_| {
+                Ok(plain(403, &json!({ "detail": suspension }).to_string()))
+            });
+
+            assert_eq!(code(core.link_poll(&http)), suspension);
+
+            assert!(!with_vault(&core, |v| v.server_denied()));
+            assert!(core.pending_link().unwrap().is_some());
+            assert_eq!(labels(&core), ["Own"]);
+            assert!(core.code_for(own, now_unix()).is_ok());
+            assert!(!core.policy_status().unwrap().codes_locked);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CodesLock {
+        Denied,
+        CheckOverdue,
+    }
+
+    #[test]
+    fn reveal_export_and_code_for_refuse_own_and_shared_codes_while_the_codes_are_locked() {
+        for lock in [CodesLock::Denied, CodesLock::CheckOverdue] {
+            let (account, server) = org_linked(true);
+            let server_check = matches!(lock, CodesLock::CheckOverdue);
+            synced(&account, server.granting_checked(&account, server_check));
+            let own = local_id(&account.core, "Own");
+            let shared = server.shared_local_id(&account.core);
+            let reauth = || Reauth::Password(account.password.clone());
+            let export = || account.core.vault_export(reauth(), "json".into(), None);
+            assert_eq!(export().unwrap().count, 2);
+            for id in [&own, &shared] {
+                assert!(account.core.credential_reveal(id.clone(), reauth()).is_ok());
+                assert!(account.core.code_for(id.clone(), now_unix()).is_ok());
+            }
+
+            match lock {
+                CodesLock::Denied => {
+                    let suspend = suspending(
+                        &account.wire,
+                        "organization_suspended",
+                        SuspendedAt::FirstAnswer,
+                    );
+                    assert_eq!(
+                        code(account.core.phones_list(&suspend)),
+                        "organization_suspended"
+                    );
+                }
+                CodesLock::CheckOverdue => account
+                    .core
+                    .edit(|v| {
+                        v.set_last_server_check(now_unix() as i64 - 2 * 3600);
+                        Ok(((), true))
+                    })
+                    .unwrap(),
+            }
+
+            assert_eq!(code(export()), crate::core::CODES_LOCKED_ERR, "{lock:?}");
+            for id in [&own, &shared] {
+                assert_eq!(
+                    code(account.core.credential_reveal(id.clone(), reauth())),
+                    crate::core::CODES_LOCKED_ERR,
+                    "{lock:?}"
+                );
+                assert_eq!(
+                    code(account.core.code_for(id.clone(), now_unix())),
+                    crate::core::CODES_LOCKED_ERR,
+                    "{lock:?}"
+                );
+            }
+        }
+    }
+
+    fn opened_with(wire: &Wire, req: &HttpRequest) -> Option<Value> {
+        let nonce = req.header(NONCE_HEADER)?;
+        let aad = request_aad(
+            wire.kind,
+            &req.method,
+            &path_of(req),
+            &wire.install_id,
+            nonce,
+        );
+        let envelope: Value = serde_json::from_slice(req.body.as_ref()?).ok()?;
+        let (_media, plain) =
+            server_open_request(wire.kind, &wire.server_private, &envelope, &aad).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    struct RotatedKey {
+        http: FakeHttp,
+        bodies: Arc<Mutex<Vec<Value>>>,
+    }
+
+    fn rotating_the_server_key_on_refresh(
+        account: &Linked,
+        answer: impl Fn(&HttpRequest) -> Value + Send + Sync + 'static,
+    ) -> RotatedKey {
+        let rotated = generate_keypair();
+        let new_wire = Wire {
+            server_private: rotated.private_key,
+            ..account.wire.clone()
+        };
+        let old = account.token.clone();
+        let fresh = random_id();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::clone(&bodies);
+        let http = FakeHttp::answering(move |req| {
+            if path_of(req) == new_wire.kind.link_refresh_route() {
+                return Ok(new_wire.sealed(
+                    req,
+                    200,
+                    &json!({ "access_token": fresh, "transport_server_public_key": rotated.public_key }),
+                ));
+            }
+            if req.header("Authorization") == Some(format!("Bearer {old}").as_str()) {
+                return Ok(plain(401, r#"{"detail":"invalid_token"}"#));
+            }
+            if req.body.as_ref().is_some_and(|b| !b.is_empty()) {
+                match opened_with(&new_wire, req) {
+                    Some(body) => opened.lock().unwrap().push(body),
+                    None => {
+                        return Ok(plain(
+                            400,
+                            r#"{"detail":"desktop_transport_request_invalid"}"#,
+                        ))
+                    }
+                }
+            }
+            Ok(new_wire.sealed(req, 200, &answer(req)))
+        });
+        RotatedKey { http, bodies }
+    }
+
+    #[test]
+    fn a_run_seals_every_body_after_a_refresh_with_the_server_key_it_returned() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Local");
+        let created = random_id();
+        let answer_id = created.clone();
+        let rotated =
+            rotating_the_server_key_on_refresh(&account, move |req| match path_of(req).as_str() {
+                CREDENTIALS_ROUTE => json!({ "id": answer_id }),
+                ME_ROUTE => json!({}),
+                _ => pull_body(Vec::new()),
+            });
+
+        let report = account.core.sync_now(&rotated.http, false).unwrap();
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(report.pushed, 1);
+        assert_eq!(
+            rotated.http.sent().iter().map(line).collect::<Vec<_>>(),
+            [
+                "GET /api/v1/desktop/sync".to_string(),
+                "POST /api/auth/desktop/refresh".to_string(),
+                "GET /api/v1/desktop/sync".to_string(),
+                format!("POST {CREDENTIALS_ROUTE}"),
+                format!("GET {ME_ROUTE}"),
+            ]
+        );
+        assert_eq!(rotated.bodies.lock().unwrap()[0]["label"], "Local");
+        assert!(with_vault(&account.core, |v| v
+            .list_credentials()
+            .iter()
+            .any(|c| c.server_id.as_deref() == Some(created.as_str()))));
+    }
+
+    #[test]
+    fn an_account_call_retried_after_a_refresh_seals_with_the_server_key_it_returned() {
+        let account = linked(ClientKind::Desktop);
+        let rotated = rotating_the_server_key_on_refresh(&account, |_| json!({ "ok": true }));
+        let pin = format!("{:06}", rand::random::<u32>() % 1_000_000);
+
+        account
+            .core
+            .phone_update_pin(&rotated.http, random_id(), pin.clone(), random_id())
+            .unwrap();
+
+        assert_eq!(rotated.http.sent().len(), 3);
+        assert_eq!(rotated.bodies.lock().unwrap()[0]["pin"], pin);
+    }
+
+    fn edited_code(
+        account: &Linked,
+        server_id: &str,
+        pending: PendingEdits,
+        rejected: crate::vault::RejectedEdits,
+    ) -> String {
+        let mut code = credential("Synced", Some(server_id.to_string()), false);
+        code.pending = pending;
+        code.rejected = rejected;
+        let mut id = None;
+        account
+            .core
+            .edit(|v| {
+                id = Some(v.add_credential(code));
+                Ok(((), true))
+            })
+            .unwrap();
+        id.unwrap().to_string()
+    }
+
+    fn editing(
+        account: &Linked,
+        server_id: &str,
+        edit_answer: impl Fn(&HttpRequest) -> (u16, Value) + Send + Sync + 'static,
+    ) -> FakeHttp {
+        let wire = account.wire.clone();
+        let row = server_credential(server_id, "Synced before");
+        FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            let (status, body) = if path == wire.kind.sync_route() {
+                (200, pull_body(vec![row.clone()]))
+            } else if path == ME_ROUTE {
+                (200, json!({}))
+            } else {
+                edit_answer(req)
+            };
+            Ok(wire.sealed(req, status, &body))
+        })
+    }
+
+    fn accepting(account: &Linked, server_id: &str) -> FakeHttp {
+        editing(account, server_id, |_| (200, json!({})))
+    }
+
+    fn rotate_line(server_id: &str) -> String {
+        format!("POST {CREDENTIALS_ROUTE}/{server_id}/rotate")
+    }
+
+    fn put_line(server_id: &str) -> String {
+        format!("PUT {CREDENTIALS_ROUTE}/{server_id}")
+    }
+
+    fn sync_line() -> String {
+        format!("GET {}", ClientKind::Desktop.sync_route())
+    }
+
+    fn me_line() -> String {
+        format!("GET {ME_ROUTE}")
+    }
+
+    fn renamed_with_a_new_secret() -> PendingEdits {
+        PendingEdits {
+            identity: true,
+            totp: true,
+            ..PendingEdits::default()
+        }
+    }
+
+    fn rejected_shown(core: &Core, id: &str) -> Vec<crate::dto::RejectedEditDto> {
+        core.list_data()
+            .unwrap()
+            .credentials
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .rejected
+    }
+
+    fn rejected_with(group: crate::dto::EditGroup, code: &str) -> Vec<crate::dto::RejectedEditDto> {
+        vec![crate::dto::RejectedEditDto {
+            group,
+            code: code.to_string(),
+        }]
+    }
+
+    fn secret_rejected(code: &str) -> crate::vault::RejectedEdits {
+        crate::vault::RejectedEdits {
+            totp: Some(code.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_edit_sends_the_new_secret_before_the_new_name() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            renamed_with_a_new_secret(),
+            Default::default(),
+        );
+        let http = accepting(&account, &server_id);
+
+        let report = account.core.sync_now(&http, false).unwrap();
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(
+            sent_lines(&http),
+            [
+                sync_line(),
+                rotate_line(&server_id),
+                put_line(&server_id),
+                me_line()
+            ]
+        );
+        assert_eq!(
+            stored(&account.core, &id).unwrap().pending,
+            PendingEdits::default()
+        );
+    }
+
+    #[test]
+    fn no_name_is_sent_while_the_secret_change_is_pending_or_rejected() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            renamed_with_a_new_secret(),
+            Default::default(),
+        );
+        let failing = editing(&account, &server_id, |_| (503, json!({ "detail": "busy" })));
+
+        let report = account.core.sync_now(&failing, false).unwrap();
+
+        assert_eq!(report.errors, ["cred_push_failed"]);
+        assert_eq!(
+            sent_lines(&failing),
+            [sync_line(), rotate_line(&server_id), me_line()]
+        );
+        let kept = stored(&account.core, &id).unwrap();
+        assert_eq!(kept.pending, renamed_with_a_new_secret());
+        assert!(kept.rejected.is_empty());
+
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        edited_code(
+            &account,
+            &server_id,
+            renamed_with_a_new_secret(),
+            secret_rejected("invalid_base32_secret"),
+        );
+        let http = accepting(&account, &server_id);
+
+        account.core.sync_now(&http, false).unwrap();
+
+        assert_eq!(sent_lines(&http), [sync_line(), me_line()]);
+    }
+
+    #[test]
+    fn a_rejected_secret_change_still_sends_the_folder_move_alone() {
+        let account = linked(ClientKind::Desktop);
+        let (server_id, folder_server_id) = (random_id(), random_id());
+        let folder = Uuid::new_v4();
+        let mut moved = credential("Synced", Some(server_id.clone()), false);
+        moved.folder_ids = vec![folder];
+        moved.pending = PendingEdits {
+            identity: true,
+            folders: true,
+            totp: true,
+        };
+        moved.rejected = secret_rejected("invalid_base32_secret");
+        let mut id = None;
+        account
+            .core
+            .edit(|v| {
+                v.data_mut().folders.push(crate::vault::Folder {
+                    id: folder,
+                    name: "Work".into(),
+                    server_id: Some(folder_server_id.clone()),
+                    position: 0,
+                    updated_at: 0,
+                    deleted: false,
+                    pending_rename: false,
+                });
+                id = Some(v.add_credential(moved));
+                Ok(((), true))
+            })
+            .unwrap();
+        let id = id.unwrap().to_string();
+        let wire = account.wire.clone();
+        let (row, folder_row) = (
+            server_credential(&server_id, "Synced before"),
+            json!([{ "id": folder_server_id, "name": "Work" }]),
+        );
+        let http = FakeHttp::answering(move |req| {
+            let body = if path_of(req) == wire.kind.sync_route() {
+                let mut pull = pull_body(vec![row.clone()]);
+                pull["folders"] = folder_row.clone();
+                pull
+            } else {
+                json!({})
+            };
+            Ok(wire.sealed(req, 200, &body))
+        });
+
+        account.core.sync_now(&http, false).unwrap();
+
+        assert_eq!(
+            sent_lines(&http),
+            [sync_line(), put_line(&server_id), me_line()]
+        );
+        let put = http
+            .sent()
+            .into_iter()
+            .find(|req| req.method == "PUT")
+            .unwrap();
+        assert_eq!(
+            account.wire.opened(&put),
+            json!({ "folder_ids": [folder_server_id] })
+        );
+        let kept = stored(&account.core, &id).unwrap();
+        assert_eq!(kept.pending, renamed_with_a_new_secret());
+        assert_eq!(kept.rejected, secret_rejected("invalid_base32_secret"));
+    }
+
+    #[test]
+    fn a_known_refusal_code_marks_its_group_rejected_and_the_run_goes_on() {
+        let cases = [
+            (
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                },
+                "POST",
+                400,
+                "invalid_base32_secret",
+                crate::dto::EditGroup::Totp,
+            ),
+            (
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                },
+                "POST",
+                403,
+                "vault_credential_read_only",
+                crate::dto::EditGroup::Totp,
+            ),
+            (
+                PendingEdits {
+                    identity: true,
+                    ..PendingEdits::default()
+                },
+                "PUT",
+                403,
+                "vault_credential_label_read_only",
+                crate::dto::EditGroup::Identity,
+            ),
+        ];
+        for (pending, refused_method, status, detail, group) in cases {
+            let account = linked(ClientKind::Desktop);
+            let server_id = random_id();
+            let id = edited_code(&account, &server_id, pending.clone(), Default::default());
+            let http = editing(&account, &server_id, move |req| {
+                if req.method == refused_method {
+                    (status, json!({ "detail": detail }))
+                } else {
+                    (200, json!({}))
+                }
+            });
+
+            let report = account.core.sync_now(&http, false).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new(), "{detail}");
+            assert_eq!(sent_lines(&http).last(), Some(&me_line()), "{detail}");
+            assert_eq!(
+                rejected_shown(&account.core, &id),
+                rejected_with(group, detail),
+                "{detail}"
+            );
+            assert_eq!(stored(&account.core, &id).unwrap().pending, pending);
+        }
+    }
+
+    #[test]
+    fn a_validation_answer_rejects_the_group_of_the_field_it_names() {
+        let cases = [
+            ("PUT", "label", crate::dto::EditGroup::Identity),
+            ("POST", "digits", crate::dto::EditGroup::Totp),
+        ];
+        for (refused_method, field, group) in cases {
+            let account = linked(ClientKind::Desktop);
+            let server_id = random_id();
+            let pending = if refused_method == "PUT" {
+                PendingEdits {
+                    identity: true,
+                    ..PendingEdits::default()
+                }
+            } else {
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                }
+            };
+            let id = edited_code(&account, &server_id, pending, Default::default());
+            let http = editing(&account, &server_id, move |req| {
+                assert_eq!(req.method, refused_method);
+                (
+                    422,
+                    json!({ "detail": [{
+                        "loc": ["body", field],
+                        "msg": "Value error",
+                        "type": "value_error",
+                    }] }),
+                )
+            });
+
+            account.core.sync_now(&http, false).unwrap();
+
+            assert_eq!(
+                rejected_shown(&account.core, &id),
+                rejected_with(group, crate::sync::INVALID_VALUE_ERR),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_answer_to_an_edit_is_retried() {
+        let answers = [
+            (400, json!({ "detail": "unknown_refusal" })),
+            (403, json!({ "detail": "not_allowed_to_manage_collection" })),
+            (404, json!({ "detail": "credential_not_found" })),
+            (409, json!({ "detail": "org_vault_locked" })),
+            (
+                422,
+                json!({ "detail": [{ "loc": ["body"], "msg": "m", "type": "t" }] }),
+            ),
+            (429, json!({ "detail": "too_many_requests" })),
+            (500, json!({ "detail": "internal_error" })),
+            (502, json!("bad gateway")),
+        ];
+        for (status, body) in answers {
+            let account = linked(ClientKind::Desktop);
+            let server_id = random_id();
+            let id = edited_code(
+                &account,
+                &server_id,
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                },
+                Default::default(),
+            );
+            let refusing = editing(&account, &server_id, move |_| (status, body.clone()));
+            account.core.sync_now(&refusing, false).unwrap();
+            assert!(rejected_shown(&account.core, &id).is_empty(), "{status}");
+
+            let http = accepting(&account, &server_id);
+            account.core.sync_now(&http, true).unwrap();
+
+            assert_eq!(
+                sent_lines(&http),
+                [sync_line(), rotate_line(&server_id), me_line()],
+                "{status}"
+            );
+            assert_eq!(
+                stored(&account.core, &id).unwrap().pending,
+                PendingEdits::default()
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejection_survives_a_restart_and_a_pull_and_is_not_retried() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            renamed_with_a_new_secret(),
+            Default::default(),
+        );
+        let refusing = editing(&account, &server_id, |_| {
+            (400, json!({ "detail": "invalid_base32_secret" }))
+        });
+        account.core.sync_now(&refusing, false).unwrap();
+        assert_eq!(
+            sent_lines(&refusing),
+            [sync_line(), rotate_line(&server_id), me_line()]
+        );
+
+        let restarted = reopened(&account);
+        let expected = rejected_with(crate::dto::EditGroup::Totp, "invalid_base32_secret");
+        assert_eq!(rejected_shown(&restarted, &id), expected);
+
+        let http = accepting(&account, &server_id);
+        restarted.sync_now(&http, true).unwrap();
+
+        assert_eq!(sent_lines(&http), [sync_line(), me_line()]);
+        assert_eq!(rejected_shown(&restarted, &id), expected);
+        assert_eq!(rejected_shown(&reopened(&account), &id), expected);
+    }
+
+    #[test]
+    fn the_next_user_edit_of_a_rejected_group_clears_it() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            PendingEdits {
+                folders: true,
+                totp: true,
+                ..PendingEdits::default()
+            },
+            crate::vault::RejectedEdits {
+                folders: Some("invalid_value".into()),
+                totp: Some("invalid_base32_secret".into()),
+                ..Default::default()
+            },
+        );
+
+        account
+            .core
+            .credential_update(
+                id.clone(),
+                CredentialPatch {
+                    label: Some("Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rejected_shown(&account.core, &id).len(), 2);
+
+        account
+            .core
+            .credentials_bulk_folder(
+                vec![id.clone()],
+                Some(account.core.folder_add("Work".into()).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            rejected_shown(&account.core, &id),
+            rejected_with(crate::dto::EditGroup::Totp, "invalid_base32_secret")
+        );
+
+        account
+            .core
+            .credential_update(
+                id.clone(),
+                CredentialPatch {
+                    secret_base32: Some(secret()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(rejected_shown(&account.core, &id).is_empty());
+
+        let http = accepting(&account, &server_id);
+        account.core.sync_now(&http, false).unwrap();
+        assert!(sent_lines(&http).contains(&rotate_line(&server_id)));
+    }
+
+    #[test]
+    fn a_refusal_rejects_nothing_when_the_value_changed_after_the_send() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            PendingEdits {
+                totp: true,
+                ..PendingEdits::default()
+            },
+            Default::default(),
+        );
+        let (core, local) = (Arc::clone(&account.core), id.clone());
+        let http = editing(&account, &server_id, move |_| {
+            core.credential_update(
+                local.clone(),
+                CredentialPatch {
+                    secret_base32: Some(secret()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (400, json!({ "detail": "invalid_base32_secret" }))
+        });
+
+        account.core.sync_now(&http, false).unwrap();
+
+        let kept = stored(&account.core, &id).unwrap();
+        assert!(kept.rejected.is_empty());
+        assert!(kept.pending.totp);
+    }
+
+    fn me_answering(account: &Linked, me: Value) {
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| Ok(wire.sealed(req, 200, &me)));
+        account.core.account_info(&http).unwrap();
+    }
+
+    fn try_add(core: &Core) -> Result<String, CoreError> {
+        core.credential_add(CredentialInput {
+            label: random_id(),
+            secret_base32: secret(),
+            ..CredentialInput::default()
+        })
+    }
+
+    fn room_left(core: &Core) -> Option<u32> {
+        core.link_status().unwrap().credential_room
+    }
+
+    fn import_items(count: usize) -> Vec<crate::dto::ImportItemDto> {
+        (0..count)
+            .map(|_| crate::dto::ImportItemDto {
+                label: random_id(),
+                account: None,
+                secret_base32: secret(),
+                logo: None,
+                tags: Vec::new(),
+                algorithm: None,
+                digits: None,
+                period: None,
+            })
+            .collect()
+    }
+
+    fn add_synced(core: &Core, label: &str, server_id: &str, is_shared: bool) -> String {
+        core.edit(|v| {
+            Ok((
+                v.add_credential(credential(label, Some(server_id.to_string()), is_shared))
+                    .to_string(),
+                true,
+            ))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_personal_account_counts_only_its_own_codes_against_the_plan() {
+        let account = linked(ClientKind::Desktop);
+        add_synced(&account.core, "Shared", &random_id(), true);
+        add_local(&account.core, "Own");
+        me_answering(
+            &account,
+            json!({ "plan_max_credentials": 2, "credential_room": 50 }),
+        );
+
+        assert_eq!(room_left(&account.core), Some(1));
+        try_add(&account.core).unwrap();
+        assert_eq!(code(try_add(&account.core)), LIMIT_ERR);
+        let status = account.core.link_status().unwrap();
+        assert_eq!(status.credentials_used, 2);
+        assert_eq!(status.credential_room, Some(0));
+    }
+
+    #[test]
+    fn an_organization_room_of_null_is_unlimited() {
+        let account = linked(ClientKind::Desktop);
+        me_answering(
+            &account,
+            json!({
+                "organization_name": "Acme Ltd",
+                "plan_max_credentials": 1,
+                "credential_room": null,
+            }),
+        );
+
+        for _ in 0..3 {
+            try_add(&account.core).unwrap();
+        }
+        assert_eq!(room_left(&account.core), None);
+        assert_eq!(
+            account
+                .core
+                .vault_import(import_items(2), false)
+                .unwrap()
+                .imported,
+            2
+        );
+    }
+
+    #[test]
+    fn an_organization_room_is_used_up_by_codes_added_since_the_account_answer() {
+        let account = linked(ClientKind::Desktop);
+        add_synced(&account.core, "Shared", &random_id(), true);
+        add_local(&account.core, "Own");
+        me_answering(
+            &account,
+            json!({
+                "organization_name": "Acme Ltd",
+                "plan_max_credentials": 100,
+                "credential_room": 2,
+            }),
+        );
+
+        assert_eq!(room_left(&account.core), Some(2));
+        try_add(&account.core).unwrap();
+        try_add(&account.core).unwrap();
+        assert_eq!(room_left(&account.core), Some(0));
+        assert_eq!(code(try_add(&account.core)), LIMIT_ERR);
+    }
+
+    #[test]
+    fn an_organization_room_is_used_up_by_an_import_since_the_account_answer() {
+        let account = linked(ClientKind::Desktop);
+        me_answering(
+            &account,
+            json!({
+                "organization_name": "Acme Ltd",
+                "plan_max_credentials": 100,
+                "credential_room": 2,
+            }),
+        );
+
+        let result = account.core.vault_import(import_items(3), false).unwrap();
+
+        assert_eq!((result.imported, result.limit_skipped), (2, 1));
+        assert_eq!(room_left(&account.core), Some(0));
+        assert_eq!(code(try_add(&account.core)), LIMIT_ERR);
+    }
+
+    #[test]
+    fn an_organization_room_is_used_up_by_codes_a_later_pull_brings() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Own");
+        me_answering(
+            &account,
+            json!({
+                "organization_name": "Acme Ltd",
+                "plan_max_credentials": 100,
+                "credential_room": 3,
+            }),
+        );
+        let wire = account.wire.clone();
+        let pull = pull_body(vec![
+            server_credential(&random_id(), "Web one"),
+            server_credential(&random_id(), "Web two"),
+        ]);
+        let http = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            CREDENTIALS_ROUTE => Ok(wire.sealed(req, 201, &json!({ "id": random_id() }))),
+            ME_ROUTE => Ok(plain(500, "")),
+            _ => Ok(wire.sealed(req, 200, &pull)),
+        });
+
+        account.core.sync_now(&http, true).unwrap();
+
+        assert!(with_vault(&account.core, |v| v
+            .list_credentials()
+            .iter()
+            .all(|c| c.server_id.is_some())));
+        assert_eq!(room_left(&account.core), Some(1));
+        try_add(&account.core).unwrap();
+        assert_eq!(code(try_add(&account.core)), LIMIT_ERR);
+    }
+
+    #[test]
+    fn a_create_a_later_pull_confirms_uses_the_room_once() {
+        let account = linked(ClientKind::Desktop);
+        me_answering(
+            &account,
+            json!({ "organization_name": "Acme Ltd", "credential_room": 2 }),
+        );
+        let id = add_local(&account.core, "Local");
+        assert_eq!(room_left(&account.core), Some(1));
+        let server = CodeServer::new(&account, true);
+        server.then(CreateFate::AnswerLost);
+        let without_me = {
+            let server = server.clone();
+            FakeHttp::answering(move |req| match path_of(req).as_str() {
+                ME_ROUTE => Ok(plain(500, "")),
+                _ => server.answer(req),
+            })
+        };
+
+        account.core.sync_now(&without_me, true).unwrap();
+        assert!(matches!(
+            stored(&account.core, &id).unwrap().create_state(),
+            CreateState::SentUnknown { .. }
+        ));
+        account.core.sync_now(&without_me, true).unwrap();
+
+        assert_eq!(
+            stored(&account.core, &id).unwrap().create_state(),
+            CreateState::Confirmed
+        );
+        assert_eq!(server.rows().len(), 1);
+        assert_eq!(room_left(&account.core), Some(1));
+        try_add(&account.core).unwrap();
+        assert_eq!(code(try_add(&account.core)), LIMIT_ERR);
+    }
+
+    #[test]
+    fn a_disconnect_forgets_the_stored_room() {
+        let account = linked(ClientKind::Desktop);
+        me_answering(
+            &account,
+            json!({ "organization_name": "Acme Ltd", "credential_room": 2 }),
+        );
+        assert!(with_vault(&account.core, |v| v.credential_room()).is_some());
+
+        disconnect_now(&account.core, &unreachable()).unwrap();
+
+        assert_eq!(with_vault(&account.core, |v| v.credential_room()), None);
+        assert_eq!(
+            with_vault(&reopened(&account), |v| v.credential_room()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_organization_answer_without_the_room_falls_back_to_the_plan() {
+        let account = linked(ClientKind::Desktop);
+        me_answering(
+            &account,
+            json!({ "organization_name": "Acme Ltd", "plan_max_credentials": 1 }),
+        );
+
+        assert_eq!(room_left(&account.core), Some(1));
+        try_add(&account.core).unwrap();
+        assert_eq!(code(try_add(&account.core)), LIMIT_ERR);
+    }
+
+    #[test]
+    fn the_next_account_answer_replaces_the_room_and_its_count() {
+        let account = linked(ClientKind::Desktop);
+        let org = |room: i64| {
+            json!({
+                "organization_name": "Acme Ltd",
+                "plan_max_credentials": 100,
+                "credential_room": room,
+            })
+        };
+        me_answering(&account, org(1));
+        try_add(&account.core).unwrap();
+        assert_eq!(room_left(&account.core), Some(0));
+
+        me_answering(&account, org(3));
+        assert_eq!(room_left(&account.core), Some(3));
+        try_add(&account.core).unwrap();
+        assert_eq!(room_left(&account.core), Some(2));
+
+        me_answering(&account, json!({ "plan_max_credentials": 3 }));
+        assert_eq!(room_left(&account.core), Some(1));
+    }
+
+    #[test]
+    fn a_sync_stores_the_organization_room_with_the_codes_it_settled() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Own");
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            CREDENTIALS_ROUTE => Ok(wire.sealed(req, 201, &json!({ "id": random_id() }))),
+            ME_ROUTE => Ok(wire.sealed(
+                req,
+                200,
+                &json!({ "organization_name": "Acme Ltd", "credential_room": 1 }),
+            )),
+            _ => Ok(wire.sealed(req, 200, &pull_body(Vec::new()))),
+        });
+
+        account.core.sync_now(&http, true).unwrap();
+
+        assert_eq!(room_left(&account.core), Some(1));
+        try_add(&account.core).unwrap();
+        assert_eq!(code(try_add(&account.core)), LIMIT_ERR);
+    }
+
+    #[test]
+    fn a_link_keeps_the_organization_room_its_account_read_answers() {
+        let (_dir, first) = unlocked(ClientKind::Desktop);
+        let again = linked(ClientKind::Desktop);
+        for (core, user) in [(&first, random_id()), (&again.core, again.user_id.clone())] {
+            let mut server = LinkServer::new(core, Some(user), IdFrom::Me);
+            server.me_fields = json!({ "organization_name": "Acme Ltd", "credential_room": 0 });
+            let http = server.http();
+            core.link_start(&http, Some(SERVER.into())).unwrap();
+            assert!(core.link_poll(&http).unwrap().connected);
+            assert!(core.link_finalize(&http).unwrap().linked);
+
+            assert_eq!(room_left(core), Some(0));
+            assert_eq!(code(try_add(core)), LIMIT_ERR);
+        }
+    }
+
+    fn account_server(account: &Linked, pull: Value) -> FakeHttp {
+        let wire = account.wire.clone();
+        let row = random_id();
+        FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == wire.kind.sync_route() {
+                return Ok(wire.sealed(req, 200, &pull));
+            }
+            if path == wire.kind.devices_route() {
+                let rows = json!([{ "id": row, "install_id": wire.install_id }]);
+                return Ok(wire.sealed(req, 200, &rows));
+            }
+            if path == CREDENTIALS_ROUTE {
+                return Ok(wire.sealed(req, 201, &json!({ "id": random_id() })));
+            }
+            Ok(wire.sealed(req, 200, &json!({})))
+        })
+    }
+
+    fn sent_unknown(label: &str) -> Credential {
+        let mut c = credential(label, None, false);
+        c.server_revision = None;
+        c.mark_create_sent();
+        c
+    }
+
+    fn listed(codes: &[crate::dto::DisconnectCodeDto]) -> Vec<String> {
+        let mut labels: Vec<String> = codes.iter().map(|c| c.label.clone()).collect();
+        labels.sort();
+        labels
+    }
+
+    fn revoked(http: &FakeHttp) -> bool {
+        http.sent().iter().any(|req| req.method == "DELETE")
+    }
+
+    #[test]
+    fn the_disconnect_preview_lists_what_is_deleted_and_what_stays() {
+        let account = linked(ClientKind::Desktop);
+        add_synced(&account.core, "Synced", &random_id(), false);
+        add_synced(&account.core, "Shared", &random_id(), true);
+        add_local(&account.core, "Local");
+        account
+            .core
+            .edit(|v| Ok((v.add_credential(sent_unknown("Pending")), true)))
+            .unwrap();
+        let gone = add_synced(&account.core, "Gone", &random_id(), false);
+        account.core.credential_delete(gone).unwrap();
+
+        let preview = account.core.disconnect_preview().unwrap();
+
+        assert_eq!(listed(&preview.deleted), ["", "Synced"]);
+        assert_eq!(listed(&preview.kept), ["Local", "Pending"]);
+        assert_eq!((preview.deleted_count, preview.kept_count), (2, 2));
+        let shared = preview.deleted.iter().find(|c| c.is_shared).unwrap();
+        assert_eq!(shared.label, "");
+        assert!(!labels(&account.core).contains(&"Shared".to_string()));
+        assert_eq!(preview.pending_changes, 3);
+        assert_eq!(preview.server_url.as_deref(), Some(SERVER));
+        assert_eq!(
+            preview.local_changes,
+            with_vault(&account.core, |v| v.local_changes())
+        );
+        let unlinked = unlocked(ClientKind::Desktop).1;
+        assert_eq!(code(unlinked.disconnect_preview()), "not_linked");
+    }
+
+    #[test]
+    fn deleting_a_code_whose_upload_is_unsettled_counts_as_a_pending_change() {
+        let account = linked(ClientKind::Desktop);
+        let id = account
+            .core
+            .edit(|v| Ok((v.add_credential(sent_unknown("Pending")), true)))
+            .unwrap();
+        let before = account.core.disconnect_preview().unwrap().pending_changes;
+
+        account.core.credential_delete(id.to_string()).unwrap();
+
+        let preview = account.core.disconnect_preview().unwrap();
+        assert_eq!(preview.pending_changes, before);
+        assert!(preview.pending_changes > 0);
+    }
+
+    #[test]
+    fn the_disconnect_preview_hides_names_while_codes_are_locked() {
+        let account = linked(ClientKind::Desktop);
+        add_synced(&account.core, "Synced", &random_id(), false);
+        add_local(&account.core, "Local");
+        account
+            .core
+            .edit(|v| {
+                v.set_server_denied(true);
+                Ok(((), true))
+            })
+            .unwrap();
+
+        let preview = account.core.disconnect_preview().unwrap();
+
+        assert_eq!(listed(&preview.deleted), [""]);
+        assert_eq!(listed(&preview.kept), [""]);
+        assert!(preview
+            .deleted
+            .iter()
+            .chain(&preview.kept)
+            .all(|c| c.account.is_none()));
+        assert_eq!((preview.deleted_count, preview.kept_count), (1, 1));
+    }
+
+    #[test]
+    fn every_local_edit_counts_as_a_change() {
+        let account = linked(ClientKind::Desktop);
+        let id = add_local(&account.core, "Local");
+        let before = with_vault(&account.core, |v| v.local_changes());
+
+        for label in ["First", "Second"] {
+            account
+                .core
+                .credential_update(
+                    id.clone(),
+                    CredentialPatch {
+                        label: Some(label.to_string()),
+                        ..CredentialPatch::default()
+                    },
+                )
+                .unwrap();
+        }
+
+        assert_eq!(with_vault(&account.core, |v| v.local_changes()), before + 2);
+        relock(&account.core, &account.password);
+        assert_eq!(with_vault(&account.core, |v| v.local_changes()), before + 2);
+    }
+
+    #[test]
+    fn an_accepted_preview_that_still_holds_disconnects() {
+        let account = linked(ClientKind::Desktop);
+        let synced = random_id();
+        let shared = random_id();
+        add_synced(&account.core, "Synced", &synced, false);
+        add_synced(&account.core, "Shared", &shared, true);
+        let preview = account.core.disconnect_preview().unwrap();
+        let mut shared_row = server_credential(&shared, "Shared");
+        shared_row["is_shared"] = json!(true);
+        let http = account_server(
+            &account,
+            pull_body(vec![server_credential(&synced, "Synced"), shared_row]),
+        );
+
+        let outcome = account.core.disconnect(&http, preview).unwrap();
+
+        assert_eq!(outcome, disconnected(false));
+        assert!(!account.core.link_status().unwrap().linked);
+        assert_eq!(labels(&account.core), Vec::<String>::new());
+        assert!(revoked(&http));
+    }
+
+    #[test]
+    fn an_edit_after_the_preview_returns_the_new_preview_and_deletes_nothing() {
+        let account = linked(ClientKind::Desktop);
+        let synced = random_id();
+        let id = add_synced(&account.core, "Synced", &synced, false);
+        let preview = account.core.disconnect_preview().unwrap();
+        account
+            .core
+            .credential_update(
+                id,
+                CredentialPatch {
+                    label: Some("Renamed".to_string()),
+                    ..CredentialPatch::default()
+                },
+            )
+            .unwrap();
+        let http = account_server(
+            &account,
+            pull_body(vec![server_credential(&synced, "Synced")]),
+        );
+
+        let outcome = account.core.disconnect(&http, preview).unwrap();
+
+        let DisconnectOutcome::DisconnectChanged { preview: fresh } = outcome else {
+            panic!("the edit was not caught: {outcome:?}");
+        };
+        assert_eq!(fresh, account.core.disconnect_preview().unwrap());
+        assert!(account.core.link_status().unwrap().linked);
+        assert_eq!(labels(&account.core), ["Renamed"]);
+        assert!(!revoked(&http));
+        assert!(!account.core.sync_now(&http, false).unwrap().skipped);
+
+        assert_eq!(
+            account.core.disconnect(&http, fresh).unwrap(),
+            disconnected(false)
+        );
+    }
+
+    #[test]
+    fn a_second_edit_of_the_same_code_after_the_preview_is_caught() {
+        let account = linked(ClientKind::Desktop);
+        let synced = random_id();
+        let id = add_synced(&account.core, "Synced", &synced, false);
+        let rename = |label: &str| {
+            account
+                .core
+                .credential_update(
+                    id.clone(),
+                    CredentialPatch {
+                        label: Some(label.to_string()),
+                        ..CredentialPatch::default()
+                    },
+                )
+                .unwrap()
+        };
+        rename("First");
+        let preview = account.core.disconnect_preview().unwrap();
+        rename("Second");
+        let http = account_server(
+            &account,
+            pull_body(vec![server_credential(&synced, "Synced")]),
+        );
+
+        let outcome = account.core.disconnect(&http, preview).unwrap();
+
+        assert!(matches!(
+            outcome,
+            DisconnectOutcome::DisconnectChanged { .. }
+        ));
+        assert!(account.core.link_status().unwrap().linked);
+        assert!(!revoked(&http));
+    }
+
+    #[test]
+    fn a_preview_of_another_link_is_not_accepted() {
+        let account = linked(ClientKind::Desktop);
+        add_synced(&account.core, "Synced", &random_id(), false);
+        let preview = account.core.disconnect_preview().unwrap();
+        {
+            let mut state = account.core.lock_state().unwrap();
+            let mut next = state.vault.as_ref().unwrap().clone();
+            let keys = generate_keypair();
+            next.set_transport_device_keys(keys.private_key, keys.public_key);
+            commit(&mut state, next).unwrap();
+        }
+
+        let outcome = account.core.disconnect(&unreachable(), preview).unwrap();
+
+        assert!(matches!(
+            outcome,
+            DisconnectOutcome::DisconnectChanged { .. }
+        ));
+        assert!(account.core.link_status().unwrap().linked);
+        assert_eq!(labels(&account.core), ["Synced"]);
+    }
+
+    #[test]
+    fn a_policy_the_sync_brings_that_requires_the_link_refuses_the_disconnect() {
+        let account = linked(ClientKind::Desktop);
+        let server = OrgServer::new(true);
+        add_synced(&account.core, "Own", &server.own_id, false);
+        let preview = account.core.disconnect_preview().unwrap();
+        let mut pull = server.granting(&account);
+        pull["policy"] = server.policy_for(
+            &account.user_id,
+            &server.org_id,
+            json!({ "require_account_link": true }),
+        );
+        let http = account_server(&account, pull);
+
+        assert_eq!(
+            code(account.core.disconnect(&http, preview)),
+            "account_link_required_by_org"
+        );
+        assert!(account.core.link_status().unwrap().linked);
+        assert!(labels(&account.core).contains(&"Own".to_string()));
+        assert!(!revoked(&http));
+    }
+
+    #[test]
+    fn a_sync_whose_save_failed_ends_the_disconnect_before_any_wipe() {
+        let account = linked(ClientKind::Desktop);
+        let server = OrgServer::new(true);
+        add_synced(&account.core, "Own", &server.own_id, false);
+        let preview = account.core.disconnect_preview().unwrap();
+        let mut pull = server.granting(&account);
+        pull["policy"] = server.policy_for(
+            &account.user_id,
+            &server.org_id,
+            json!({ "require_account_link": true }),
+        );
+        let wire = account.wire.clone();
+        let http = FakeHttp::answering(move |req| {
+            if path_of(req) == wire.kind.sync_route() {
+                save_faults::fail_once_at(SavedFile::Vault, SaveStep::Write);
+                return Ok(wire.sealed(req, 200, &pull));
+            }
+            Ok(wire.sealed(req, 200, &json!({})))
+        });
+
+        assert_eq!(code(account.core.disconnect(&http, preview)), "io_error");
+
+        assert!(account.core.link_status().unwrap().linked);
+        assert!(labels(&account.core).contains(&"Own".to_string()));
+        assert!(!revoked(&http));
+    }
+
+    #[test]
+    fn a_failed_sync_keeps_the_codes_whose_upload_is_unsettled() {
+        let account = linked(ClientKind::Desktop);
+        add_synced(&account.core, "Synced", &random_id(), false);
+        add_local(&account.core, "Local");
+        account
+            .core
+            .edit(|v| Ok((v.add_credential(sent_unknown("Pending")), true)))
+            .unwrap();
+        let preview = account.core.disconnect_preview().unwrap();
+        assert_eq!(listed(&preview.kept), ["Local", "Pending"]);
+
+        let outcome = account.core.disconnect(&unreachable(), preview).unwrap();
+
+        assert_eq!(outcome, disconnected(true));
+        assert!(!account.core.link_status().unwrap().linked);
+        assert_eq!(labels(&account.core), ["Local", "Pending"]);
+    }
+
+    #[test]
+    fn a_code_the_sync_uploads_is_shown_for_deletion_before_it_goes() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Local");
+        let preview = account.core.disconnect_preview().unwrap();
+        assert_eq!(listed(&preview.kept), ["Local"]);
+        let http = account_server(&account, pull_body(Vec::new()));
+
+        let outcome = account.core.disconnect(&http, preview).unwrap();
+
+        let DisconnectOutcome::DisconnectChanged { preview: fresh } = outcome else {
+            panic!("the upload was not caught: {outcome:?}");
+        };
+        assert_eq!(listed(&fresh.deleted), ["Local"]);
+        assert_eq!(labels(&account.core), ["Local"]);
+        assert!(!revoked(&http));
+    }
+
+    #[test]
+    fn the_device_is_revoked_after_the_wipe_and_its_failure_reported() {
+        let account = linked(ClientKind::Desktop);
+        let synced = random_id();
+        add_synced(&account.core, "Synced", &synced, false);
+        let preview = account.core.disconnect_preview().unwrap();
+        let wire = account.wire.clone();
+        let core = Arc::clone(&account.core);
+        let pull = pull_body(vec![server_credential(&synced, "Synced")]);
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == wire.kind.devices_route() {
+                assert!(!core.link_status().unwrap().linked);
+                assert_eq!(labels(&core), Vec::<String>::new());
+                return Err(HttpError::Unreachable);
+            }
+            if path == wire.kind.sync_route() {
+                return Ok(wire.sealed(req, 200, &pull));
+            }
+            Ok(wire.sealed(req, 200, &json!({})))
+        });
+
+        let outcome = account.core.disconnect(&http, preview).unwrap();
+
+        assert_eq!(outcome, disconnected(true));
+        assert!(http
+            .sent()
+            .iter()
+            .any(|req| path_of(req) == ClientKind::Desktop.devices_route()));
+    }
+
+    #[test]
+    fn no_other_sync_runs_while_a_disconnect_holds_the_sync_gate() {
+        let account = linked(ClientKind::Desktop);
+        let preview = account.core.disconnect_preview().unwrap();
+        let wire = account.wire.clone();
+        let core = Arc::clone(&account.core);
+        let other = Arc::new(unreachable());
+        let tried = Arc::clone(&other);
+        let accepted = preview.clone();
+        let http = FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            if path == wire.kind.sync_route() || path == wire.kind.devices_route() {
+                assert!(core.sync_now(tried.as_ref(), true).unwrap().skipped);
+                assert_eq!(
+                    code(core.disconnect(tried.as_ref(), accepted.clone())),
+                    SYNC_IN_PROGRESS_ERR
+                );
+            }
+            if path == wire.kind.sync_route() {
+                return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
+            }
+            Ok(wire.sealed(req, 200, &json!([])))
+        });
+
+        assert_eq!(
+            account.core.disconnect(&http, preview).unwrap(),
+            disconnected(false)
+        );
+        assert!(other.sent().is_empty());
+        assert!(http
+            .sent()
+            .iter()
+            .any(|req| path_of(req) == ClientKind::Desktop.devices_route()));
+        assert!(!account.core.lock_state().unwrap().net.sync.is_in_flight());
+    }
+
+    #[test]
+    fn an_unlink_the_disconnect_sync_meets_ends_it_with_that_unlink() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "Local");
+        let preview = account.core.disconnect_preview().unwrap();
+        let http = FakeHttp::answering(|_| Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#)));
+
+        assert_eq!(
+            code(account.core.disconnect(&http, preview)),
+            "desktop_unlinked"
+        );
+        assert!(account.core.take_account_unlinked().unwrap().is_some());
+        assert_eq!(labels(&account.core), ["Local"]);
+        assert_eq!(http.sent().len(), 1);
     }
 }

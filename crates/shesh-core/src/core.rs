@@ -27,7 +27,7 @@ const DEFAULT_DIGITS: u32 = crate::portable::DEFAULT_DIGITS;
 const DEFAULT_PERIOD: u64 = crate::portable::DEFAULT_PERIOD;
 const MAX_PERIOD: u64 = 120;
 
-pub(crate) const SERVER_CHECK_ERR: &str = "server_check_required_by_org";
+const CODES_LOCKED_ERR: &str = "codes_locked";
 
 const CONFIG_FETCH_ERR: &str = "config_fetch_failed";
 
@@ -55,6 +55,7 @@ struct State {
     link_epoch: u64,
     denials: u64,
     pending_restrictions: Vec<account::PendingRestriction>,
+    own_device_row: Option<account::OwnDeviceRow>,
 }
 
 fn commit(state: &mut State, next: Vault) -> Result<(), CoreError> {
@@ -145,10 +146,21 @@ pub(crate) fn credential_quota_left(vault: &Vault) -> Option<usize> {
     if !vault.is_linked() {
         return None;
     }
-    crate::sync::credential_quota_remaining(
-        vault.list_credentials().len(),
-        vault.plan_max_credentials(),
-    )
+    let own = vault.own_credential_count();
+    match vault.credential_room() {
+        Some(room) => room.left(own),
+        None => crate::sync::credential_quota_remaining(
+            usize::try_from(own).unwrap_or(usize::MAX),
+            vault.plan_max_credentials(),
+        ),
+    }
+}
+
+fn refuse_locked_codes(vault: &Vault, now: u64) -> Result<(), CoreError> {
+    if vault.codes_locked(now as i64) {
+        return Err(CODES_LOCKED_ERR.into());
+    }
+    Ok(())
 }
 
 fn usable_credentials(vault: &Vault, now: u64) -> Vec<&Credential> {
@@ -223,6 +235,7 @@ impl Core {
         if !changed {
             return Ok(out);
         }
+        next.count_local_change();
         commit(&mut state, next)?;
         Ok(out)
     }
@@ -401,9 +414,7 @@ impl Core {
         let state = self.lock_state()?;
         let vault = state.vault.as_ref().ok_or("locked")?;
         let now = now_unix();
-        if vault.codes_locked(now as i64) {
-            return Err(SERVER_CHECK_ERR.into());
-        }
+        refuse_locked_codes(vault, now)?;
         let c = usable_credential(vault, &id, now)?;
         totp::generate(
             &c.secret_base32,
@@ -457,6 +468,7 @@ impl Core {
                 server_revision: None,
                 pending: PendingEdits::default(),
                 create_attempt: None,
+                rejected: Default::default(),
             };
             let id = vault.add_credential(cred);
             Ok((id.to_string(), true))
@@ -587,9 +599,7 @@ impl Core {
         self.check_reauth(&reauth)?;
 
         let now = now_unix();
-        if vault.codes_locked(now as i64) {
-            return Err(SERVER_CHECK_ERR.into());
-        }
+        refuse_locked_codes(vault, now)?;
 
         Ok(usable_credential(vault, &id, now)?.secret_base32.clone())
     }
@@ -657,7 +667,9 @@ impl Core {
 
         self.check_reauth(&reauth)?;
 
-        let creds = usable_credentials(vault, now_unix());
+        let now = now_unix();
+        refuse_locked_codes(vault, now)?;
+        let creds = usable_credentials(vault, now);
         let content = match format.as_str() {
             "aegis-encrypted" => {
                 let password = export_password.unwrap_or_default();
@@ -1082,6 +1094,7 @@ pub(crate) fn import_into_vault(
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         };
         vault.add_credential(cred);
         imported += 1;
@@ -1138,6 +1151,7 @@ mod import_export_tests {
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         }
     }
 
@@ -2391,9 +2405,18 @@ mod tests {
                 "label",
                 "logo",
                 "period",
+                "rejected",
                 "server_id",
                 "shared_by"
             ]
+        );
+        assert_eq!(
+            serde_json::to_value(crate::dto::RejectedEditDto {
+                group: crate::dto::EditGroup::Totp,
+                code: "invalid_value".into(),
+            })
+            .unwrap(),
+            serde_json::json!({ "group": "totp", "code": "invalid_value" })
         );
         assert!(Uuid::parse_str(data["credentials"][0]["id"].as_str().unwrap()).is_ok());
         assert_eq!(keys(&data["folders"][0]), ["id", "name", "position"]);
