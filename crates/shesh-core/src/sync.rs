@@ -547,10 +547,7 @@ pub fn plan_credential_update(
     let rejected = c.rejected.groups();
     let put_groups = PendingEdits {
         identity: c.pending.identity && !rejected.identity && !rejected.totp,
-        folders: c.pending.folders
-            && !rejected.folders
-            && !rejected.totp
-            && mapped.len() == c.folder_ids.len(),
+        folders: c.pending.folders && !rejected.folders && mapped.len() == c.folder_ids.len(),
         totp: false,
     };
     let put = (put_groups.identity || put_groups.folders).then(|| {
@@ -4037,24 +4034,36 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_secret_change_holds_back_the_name_and_a_rejected_group_is_not_sent() {
+    fn a_rejected_secret_change_holds_back_the_name_only_and_a_rejected_group_is_not_sent() {
         let pending = plan_credential_update(
             &pending_edit(every_group(), Default::default()),
             &HashMap::new(),
         );
         assert!(pending.rotate.is_some() && pending.put.is_some());
 
-        let secret_rejected = plan_credential_update(
-            &pending_edit(
-                every_group(),
-                crate::vault::RejectedEdits {
-                    totp: Some("invalid_base32_secret".into()),
-                    ..Default::default()
-                },
-            ),
-            &HashMap::new(),
+        let mut moved = pending_edit(
+            every_group(),
+            crate::vault::RejectedEdits {
+                totp: Some("invalid_base32_secret".into()),
+                ..Default::default()
+            },
         );
-        assert!(secret_rejected.rotate.is_none() && secret_rejected.put.is_none());
+        let folder = Uuid::new_v4();
+        moved.folder_ids = vec![folder];
+        let secret_rejected =
+            plan_credential_update(&moved, &HashMap::from([(folder, "srv-folder".to_string())]));
+        assert!(secret_rejected.rotate.is_none());
+        assert_eq!(
+            secret_rejected.put,
+            Some(serde_json::json!({ "folder_ids": ["srv-folder"] }))
+        );
+        assert_eq!(
+            secret_rejected.put_groups,
+            PendingEdits {
+                folders: true,
+                ..PendingEdits::default()
+            }
+        );
 
         let name_rejected = plan_credential_update(
             &pending_edit(
