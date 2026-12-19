@@ -20,6 +20,8 @@ const SEND_ROUTE: &str = "/api/send";
 
 const SEND_FAILED_ERR: &str = "analytics_send_failed";
 
+const REJECTED_ERR: &str = "analytics_rejected";
+
 const SCREENS: [&str; 9] = [
     "firstrun", "connect", "create", "unlock", "main", "edit", "settings", "phones", "account",
 ];
@@ -112,6 +114,7 @@ struct Inner {
 pub(crate) struct Sender<'a> {
     pub(crate) client: ClientKind,
     pub(crate) app_version: &'a str,
+    pub(crate) os_version: &'a str,
     pub(crate) install_id: String,
 }
 
@@ -162,25 +165,36 @@ fn event_request(
         .map(|(field, value)| (field.clone(), json!(value)))
         .collect();
     data.insert("install_id".to_string(), json!(sender.install_id));
-    let body = json!({
-        "type": "event",
-        "payload": {
-            "website": website,
-            "name": event.name,
-            "data": data,
-            "hostname": sender.client.analytics_hostname(),
-            "url": event.url,
-        },
+    let mut payload = json!({
+        "website": website,
+        "name": event.name,
+        "data": data,
+        "hostname": sender.client.analytics_hostname(),
+        "url": event.url,
     });
+    if let Some(device) = sender.client.analytics_device() {
+        payload["device"] = json!(device);
+    }
+    let body = json!({ "type": "event", "payload": payload });
     HttpRequest {
         method: "POST".to_string(),
         url: join(&normalize_server(Some(base.to_string())), SEND_ROUTE),
         headers: vec![
-            HttpHeader::new("User-Agent", sender.client.user_agent(sender.app_version)),
+            HttpHeader::new(
+                "User-Agent",
+                sender
+                    .client
+                    .analytics_user_agent(sender.os_version, sender.app_version),
+            ),
             HttpHeader::new("Content-Type", "application/json"),
         ],
         body: Some(body.to_string().into_bytes()),
     }
+}
+
+fn rejected_as_a_bot(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|answer| answer == json!({ "beep": "boop" }))
 }
 
 impl Analytics {
@@ -273,6 +287,7 @@ impl Analytics {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return Ok(()),
         };
+        let mut rejected = false;
         loop {
             let next = self.with(|inner| {
                 let stored = &inner.stored;
@@ -285,7 +300,11 @@ impl Analytics {
                 Some((event.id.clone(), request))
             })?;
             let Some((sent_id, request)) = next else {
-                return Ok(());
+                return if rejected {
+                    Err(REJECTED_ERR.into())
+                } else {
+                    Ok(())
+                };
             };
             match http.send(request) {
                 Err(HttpError::Cancelled) => return Err("cancelled".into()),
@@ -293,6 +312,7 @@ impl Analytics {
                 Ok(response) if !(200..300).contains(&response.status) => {
                     return Err(SEND_FAILED_ERR.into())
                 }
+                Ok(response) if rejected_as_a_bot(&response.body) => rejected = true,
                 Ok(_) => {}
             }
             self.with(|inner| {
@@ -326,13 +346,22 @@ mod tests {
     const UMAMI: &str = "https://stats.example.test";
 
     fn host_in(dir: &Path, client: ClientKind) -> HostConfig {
+        host_with(dir, client, "3.4.5", "Test OS 1")
+    }
+
+    fn host_with(
+        dir: &Path,
+        client: ClientKind,
+        app_version: &str,
+        os_version: &str,
+    ) -> HostConfig {
         HostConfig {
             client,
             data_dir: dir.to_path_buf(),
-            app_version: "3.4.5".to_string(),
+            app_version: app_version.to_string(),
             device: DeviceInfo {
                 hostname: "host.example.test".to_string(),
-                os_version: "Test OS 1".to_string(),
+                os_version: os_version.to_string(),
                 arch: "x86_64".to_string(),
             },
         }
@@ -361,8 +390,12 @@ mod tests {
     }
 
     fn unconfigured(client: ClientKind) -> Setup {
+        unconfigured_on(|dir| host_in(dir, client))
+    }
+
+    fn unconfigured_on(host: impl FnOnce(&Path) -> HostConfig) -> Setup {
         let dir = tempfile::tempdir().unwrap();
-        let core = Arc::new(Core::new(host_in(dir.path(), client)));
+        let core = Arc::new(Core::new(host(dir.path())));
         Setup {
             dir,
             core,
@@ -371,7 +404,11 @@ mod tests {
     }
 
     fn configured(client: ClientKind) -> Setup {
-        let setup = unconfigured(client);
+        configured_on(|dir| host_in(dir, client))
+    }
+
+    fn configured_on(host: impl FnOnce(&Path) -> HostConfig) -> Setup {
+        let setup = unconfigured_on(host);
         setup
             .core
             .fetch_config(&config_answer(&format!("{UMAMI}/"), &setup.website))
@@ -414,6 +451,22 @@ mod tests {
             .map(|b| b["payload"]["data"]["pulled"].as_u64().unwrap())
             .collect()
     }
+
+    fn pulled_on_disk(s: &Setup) -> Vec<u64> {
+        s.stored()["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["data"]["pulled"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn pulled_in(request: &HttpRequest) -> u64 {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        body["payload"]["data"]["pulled"].as_u64().unwrap()
+    }
+
+    const BEEP_BOOP: &str = r#"{"beep":"boop"}"#;
 
     fn keys(value: &Value) -> BTreeSet<String> {
         value.as_object().unwrap().keys().cloned().collect()
@@ -693,9 +746,19 @@ mod tests {
 
     #[test]
     fn the_payload_and_user_agent_are_the_clients() {
-        for (client, hostname, agent) in [
-            (ClientKind::Desktop, "desktop", "CodeSheshDesktop/3.4.5"),
-            (ClientKind::Android, "android", "CodeSheshAndroid/3.4.5"),
+        for (client, hostname, agent, device) in [
+            (
+                ClientKind::Desktop,
+                "desktop",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CodeSheshDesktop/3.4.5",
+                None,
+            ),
+            (
+                ClientKind::Android,
+                "android",
+                "Mozilla/5.0 (Linux; Android 1) CodeSheshAndroid/3.4.5",
+                Some("mobile"),
+            ),
         ] {
             let s = configured(client);
             track_on(
@@ -718,23 +781,184 @@ mod tests {
                     HttpHeader::new("Content-Type", "application/json"),
                 ]
             );
+            let mut payload = json!({
+                "website": s.website,
+                "name": "sync_completed",
+                "data": {
+                    "pulled": 1,
+                    "pushed": 2,
+                    "deleted": 3,
+                    "install_id": s.core.install_state().unwrap().install_id,
+                },
+                "hostname": hostname,
+                "url": "/settings",
+            });
+            if let Some(device) = device {
+                payload["device"] = json!(device);
+            }
             assert_eq!(
                 bodies(&http)[0],
+                json!({ "type": "event", "payload": payload }),
+                "{client:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_android_payload_names_a_mobile_device() {
+        for (client, device) in [
+            (ClientKind::Desktop, Value::Null),
+            (ClientKind::Android, json!("mobile")),
+        ] {
+            let s = configured(client);
+            track(&s.core, "app_opened", &[]);
+            let http = recorder();
+            s.core.analytics_flush(&http).unwrap();
+
+            let payload = &bodies(&http)[0]["payload"];
+            assert_eq!(payload["device"], device, "{client:?}");
+            assert_eq!(
+                payload.as_object().unwrap().contains_key("device"),
+                !device.is_null(),
+                "{client:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_server_api_requests_still_carry_no_user_agent_from_the_core() {
+        for (client, product) in [
+            (ClientKind::Desktop, "CodeSheshDesktop/3.4.5"),
+            (ClientKind::Android, "CodeSheshAndroid/3.4.5"),
+        ] {
+            let s = unconfigured(client);
+            let config = config_answer(UMAMI, &s.website);
+            s.core.fetch_config(&config).unwrap();
+            track(&s.core, "app_opened", &[]);
+            let http = recorder();
+            s.core.analytics_flush(&http).unwrap();
+
+            assert_eq!(config.sent()[0].header("User-Agent"), None, "{client:?}");
+            assert_eq!(client.user_agent("3.4.5"), product);
+            let umami_agent = http.sent()[0].header("User-Agent").unwrap().to_string();
+            assert!(umami_agent.starts_with("Mozilla/5.0 ("), "{umami_agent}");
+            assert!(
+                umami_agent.ends_with(&format!(") {product}")),
+                "{umami_agent}"
+            );
+        }
+    }
+
+    const UMAMI_USER_AGENTS: &str =
+        include_str!("../../../tests-js/fixtures/umami-user-agents.json");
+
+    #[test]
+    fn the_umami_user_agents_are_the_ones_tests_js_checks_against_isbot() {
+        let cases = [
+            (ClientKind::Desktop, "desktop", "1.0.0", ""),
+            (ClientKind::Android, "android", "0.1.0", "15"),
+            (ClientKind::Android, "android", "0.1.0", "Android 15"),
+            (ClientKind::Android, "android", "0.1.0", "14.0.1"),
+            (ClientKind::Android, "android", "0.2.0-preview.3", "15"),
+            (ClientKind::Android, "android", "0.1.0", ""),
+        ];
+        let produced: Vec<Value> = cases
+            .iter()
+            .map(|(client, name, app_version, os_version)| {
+                let s = configured_on(|dir| host_with(dir, *client, app_version, os_version));
+                track(&s.core, "app_opened", &[]);
+                let http = recorder();
+                s.core.analytics_flush(&http).unwrap();
                 json!({
-                    "type": "event",
-                    "payload": {
-                        "website": s.website,
-                        "name": "sync_completed",
-                        "data": {
-                            "pulled": 1,
-                            "pushed": 2,
-                            "deleted": 3,
-                            "install_id": s.core.install_state().unwrap().install_id,
-                        },
-                        "hostname": hostname,
-                        "url": "/settings",
-                    },
+                    "client": name,
+                    "app_version": app_version,
+                    "os_version": os_version,
+                    "user_agent": http.sent()[0].header("User-Agent").unwrap(),
                 })
+            })
+            .collect();
+
+        let pinned: Value = serde_json::from_str(UMAMI_USER_AGENTS).unwrap();
+        assert_eq!(pinned, Value::Array(produced));
+    }
+
+    #[test]
+    fn an_event_rejected_as_a_bot_is_dropped_and_the_others_are_sent() {
+        let s = configured(ClientKind::Android);
+        for n in 0..3 {
+            track_sync(&s.core, n);
+        }
+        let http = FakeHttp::answering(|request| match pulled_in(request) {
+            1 => Ok(plain(200, BEEP_BOOP)),
+            _ => ok(),
+        });
+
+        assert_eq!(
+            s.core.analytics_flush(&http).unwrap_err().code(),
+            "analytics_rejected"
+        );
+
+        assert_eq!(pulled(&http), vec![0, 1, 2]);
+        assert!(pulled_on_disk(&s).is_empty());
+        let again = recorder();
+        s.core.analytics_flush(&again).unwrap();
+        assert!(again.sent().is_empty());
+    }
+
+    #[test]
+    fn a_rejected_event_is_not_retried_when_a_later_send_fails() {
+        let s = configured(ClientKind::Android);
+        for n in 0..4 {
+            track_sync(&s.core, n);
+        }
+        let http = FakeHttp::answering(|request| match pulled_in(request) {
+            0 => Ok(plain(200, BEEP_BOOP)),
+            1 => ok(),
+            _ => Err(HttpError::Unreachable),
+        });
+
+        assert_eq!(
+            s.core.analytics_flush(&http).unwrap_err().code(),
+            "analytics_send_failed"
+        );
+
+        assert_eq!(pulled(&http), vec![0, 1, 2]);
+        assert_eq!(pulled_on_disk(&s), vec![2, 3]);
+        let again = recorder();
+        s.core.analytics_flush(&again).unwrap();
+        assert_eq!(pulled(&again), vec![2, 3]);
+    }
+
+    #[test]
+    fn only_a_beep_boop_answer_is_a_rejection() {
+        for (status, body, expected) in [
+            (200, BEEP_BOOP, Err("analytics_rejected")),
+            (202, " { \"beep\" : \"boop\" }\n", Err("analytics_rejected")),
+            (503, BEEP_BOOP, Err("analytics_send_failed")),
+            (200, "{}", Ok(())),
+            (200, "", Ok(())),
+            (200, "beep boop", Ok(())),
+            (200, r#"{"beep":"boop","cache":"x"}"#, Ok(())),
+            (200, r#"{"beep":"bop"}"#, Ok(())),
+            (200, r#"["beep","boop"]"#, Ok(())),
+            (201, r#""beep:boop""#, Ok(())),
+        ] {
+            let s = configured(ClientKind::Desktop);
+            track_sync(&s.core, 0);
+            let http = FakeHttp::answering(move |_| Ok(plain(status, body)));
+
+            let outcome = s
+                .core
+                .analytics_flush(&http)
+                .map_err(|e| e.code().to_string());
+
+            assert_eq!(outcome, expected.map_err(str::to_string), "{status} {body}");
+            assert_eq!(http.sent().len(), 1, "{status} {body}");
+            let kept = expected == Err("analytics_send_failed");
+            assert_eq!(
+                pulled_on_disk(&s),
+                if kept { vec![0] } else { vec![] },
+                "{status} {body}"
             );
         }
     }

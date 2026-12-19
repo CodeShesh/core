@@ -989,6 +989,7 @@ impl Core {
             &Sender {
                 client: self.host.client,
                 app_version: &self.host.app_version,
+                os_version: &self.host.device.os_version,
                 install_id,
             },
         )

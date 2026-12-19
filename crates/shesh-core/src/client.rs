@@ -26,6 +26,40 @@ struct Wire {
     export_app: &'static str,
     analytics_hostname: &'static str,
     user_agent_product: &'static str,
+    analytics_platform: fn(&str) -> String,
+    analytics_device: Option<&'static str>,
+}
+
+const RELEASE_MAX_LEN: usize = 8;
+
+fn desktop_platform(_os_version: &str) -> String {
+    "Windows NT 10.0; Win64; x64".to_string()
+}
+
+fn release_number(version: &str) -> &str {
+    let end = version
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(version.len());
+    version[..end].trim_end_matches('.')
+}
+
+fn android_release(os_version: &str) -> &str {
+    let Some(start) = os_version.find(|c: char| c.is_ascii_digit()) else {
+        return "";
+    };
+    let run = &os_version[start..];
+    let end = run
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(run.len())
+        .min(RELEASE_MAX_LEN);
+    run[..end].trim_end_matches('.')
+}
+
+fn android_platform(os_version: &str) -> String {
+    match android_release(os_version) {
+        "" => "Linux; Android".to_string(),
+        release => format!("Linux; Android {release}"),
+    }
 }
 
 const DESKTOP: Wire = Wire {
@@ -49,6 +83,8 @@ const DESKTOP: Wire = Wire {
     export_app: "code-shesh-desktop",
     analytics_hostname: "desktop",
     user_agent_product: "CodeSheshDesktop",
+    analytics_platform: desktop_platform,
+    analytics_device: None,
 };
 
 const ANDROID: Wire = Wire {
@@ -72,6 +108,8 @@ const ANDROID: Wire = Wire {
     export_app: "code-shesh-android",
     analytics_hostname: "android",
     user_agent_product: "CodeSheshAndroid",
+    analytics_platform: android_platform,
+    analytics_device: Some("mobile"),
 };
 
 impl ClientKind {
@@ -165,6 +203,18 @@ impl ClientKind {
     pub fn user_agent(self, version: &str) -> String {
         format!("{}/{version}", self.wire().user_agent_product)
     }
+
+    pub(crate) fn analytics_user_agent(self, os_version: &str, version: &str) -> String {
+        format!(
+            "Mozilla/5.0 ({}) {}",
+            (self.wire().analytics_platform)(os_version),
+            self.user_agent(release_number(version))
+        )
+    }
+
+    pub(crate) fn analytics_device(self) -> Option<&'static str> {
+        self.wire().analytics_device
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +252,7 @@ mod tests {
         assert_eq!(c.export_app(), "code-shesh-desktop");
         assert_eq!(c.analytics_hostname(), "desktop");
         assert_eq!(c.user_agent("1.2.3"), "CodeSheshDesktop/1.2.3");
+        assert_eq!(c.analytics_device(), None);
     }
 
     #[test]
@@ -235,5 +286,42 @@ mod tests {
         assert_eq!(c.export_app(), "code-shesh-android");
         assert_eq!(c.analytics_hostname(), "android");
         assert_eq!(c.user_agent("1.2.3"), "CodeSheshAndroid/1.2.3");
+        assert_eq!(c.analytics_device(), Some("mobile"));
+    }
+
+    #[test]
+    fn the_desktop_analytics_user_agent_names_windows_whatever_the_os_version() {
+        for os_version in ["", "Windows 11 Pro 10.0.26300", "15"] {
+            assert_eq!(
+                ClientKind::Desktop.analytics_user_agent(os_version, "1.2.3"),
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CodeSheshDesktop/1.2.3"
+            );
+        }
+    }
+
+    #[test]
+    fn the_android_analytics_user_agent_carries_the_release_from_the_os_version() {
+        for (os_version, platform) in [
+            ("15", "Linux; Android 15"),
+            ("Android 15", "Linux; Android 15"),
+            ("14.0.1", "Linux; Android 14.0.1"),
+            ("Android 16 (API 36)", "Linux; Android 16"),
+            ("v.15", "Linux; Android 15"),
+            ("15.", "Linux; Android 15"),
+            ("123456789", "Linux; Android 12345678"),
+            ("1234567.89", "Linux; Android 1234567"),
+            ("12.4.5.6.7", "Linux; Android 12.4.5.6"),
+            ("12.4.56.7", "Linux; Android 12.4.56"),
+            ("", "Linux; Android"),
+            ("Android", "Linux; Android"),
+            ("Android .", "Linux; Android"),
+            ("\u{0661}\u{0665}", "Linux; Android"),
+        ] {
+            assert_eq!(
+                ClientKind::Android.analytics_user_agent(os_version, "1.2.3"),
+                format!("Mozilla/5.0 ({platform}) CodeSheshAndroid/1.2.3"),
+                "{os_version:?}"
+            );
+        }
     }
 }

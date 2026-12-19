@@ -8,6 +8,8 @@ const { spawnSync } = require("child_process");
 const P = require("./site-parsers.js");
 
 const FIXTURES = path.join(__dirname, "fixtures");
+const UMAMI_USER_AGENTS = path.join(FIXTURES, "umami-user-agents.json");
+const { isbot } = require("./vendor/isbot-5.1.42/index.js");
 const EXPECTED = path.join(__dirname, "expected-site.json");
 const UPDATE = process.argv.includes("--update");
 
@@ -443,6 +445,21 @@ if (googleItems.length === 1) {
     g.algorithm === "SHA256" && g.digits === 8 && g.period === undefined,
     `read ${g.algorithm}/${g.digits}/${g.period}`
   );
+}
+
+console.log("\nUmami does not take the apps for bots");
+
+const umamiCases = JSON.parse(fs.readFileSync(UMAMI_USER_AGENTS, "utf8"));
+check("umami user agents", umamiCases.length > 0, "the fixture lists no user agents");
+for (const { client, os_version, user_agent } of umamiCases) {
+  check(
+    `umami user agent (${client}, os_version ${JSON.stringify(os_version)})`,
+    typeof user_agent === "string" && user_agent !== "" && !isbot(user_agent),
+    `isbot takes ${JSON.stringify(user_agent)} for a bot`
+  );
+}
+for (const bare of ["CodeSheshAndroid/0.1.0", "CodeSheshDesktop/1.0.0", "Mozilla/5.0 (Linux; Android 15) CodeSheshAndroid/0.1.0-preview"]) {
+  check("isbot", isbot(bare), `isbot does not take ${bare} for a bot`);
 }
 
 function rustCrosscheck(request) {
