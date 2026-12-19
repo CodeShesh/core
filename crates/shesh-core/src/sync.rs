@@ -940,6 +940,10 @@ pub struct UnlinkWipe {
     pub credentials_kept: usize,
 }
 
+pub fn kept_after_unlink(c: &Credential) -> bool {
+    c.server_id.is_none() && !c.deleted
+}
+
 pub fn wipe_account_data(data: &mut VaultData, now: i64) -> UnlinkWipe {
     let mut stats = UnlinkWipe::default();
 
@@ -957,8 +961,7 @@ pub fn wipe_account_data(data: &mut VaultData, now: i64) -> UnlinkWipe {
     data.folders.retain(|f| f.server_id.is_none() && !f.deleted);
 
     let before = data.credentials.len();
-    data.credentials
-        .retain(|c| c.server_id.is_none() && !c.deleted);
+    data.credentials.retain(kept_after_unlink);
     stats.credentials_removed = before - data.credentials.len();
     stats.credentials_kept = data.credentials.len();
 
@@ -979,6 +982,7 @@ pub fn wipe_account_data(data: &mut VaultData, now: i64) -> UnlinkWipe {
     data.meta.linked_org_name = None;
     data.meta.last_sync_at = None;
     data.meta.plan_max_credentials = None;
+    data.meta.credential_room = None;
     data.meta.linked_user_id = None;
     data.meta.client_policy = None;
     data.meta.last_server_check = None;
@@ -1238,6 +1242,8 @@ mod tests {
                 org_access: None,
                 organization_id: None,
                 policy_in_last_answer: false,
+                credential_room: None,
+                local_changes: 0,
             },
         }
     }

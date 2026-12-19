@@ -320,6 +320,24 @@ pub struct Meta {
     pub organization_id: Option<String>,
     #[serde(default)]
     pub policy_in_last_answer: bool,
+    #[serde(default)]
+    pub credential_room: Option<CredentialRoom>,
+    #[serde(default)]
+    pub local_changes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CredentialRoom {
+    pub room: Option<i64>,
+    pub own_count: u64,
+}
+
+impl CredentialRoom {
+    pub fn left(&self, own_count: u64) -> Option<usize> {
+        let grown = own_count.saturating_sub(self.own_count);
+        self.room
+            .map(|room| usize::try_from(room.saturating_sub_unsigned(grown)).unwrap_or(0))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -740,6 +758,8 @@ impl Vault {
                 org_access: None,
                 organization_id: None,
                 policy_in_last_answer: false,
+                credential_room: None,
+                local_changes: 0,
             },
         };
 
@@ -1116,6 +1136,26 @@ impl Vault {
         self.data.meta.plan_max_credentials
     }
 
+    pub fn credential_room(&self) -> Option<CredentialRoom> {
+        self.data.meta.credential_room
+    }
+
+    pub fn own_credential_count(&self) -> u64 {
+        self.data
+            .credentials
+            .iter()
+            .filter(|c| !c.deleted && !c.is_shared)
+            .count() as u64
+    }
+
+    pub fn local_changes(&self) -> u64 {
+        self.data.meta.local_changes
+    }
+
+    pub fn count_local_change(&mut self) {
+        self.data.meta.local_changes = self.data.meta.local_changes.wrapping_add(1);
+    }
+
     pub fn last_sync_at(&self) -> Option<i64> {
         self.data.meta.last_sync_at
     }
@@ -1239,6 +1279,11 @@ impl Vault {
         self.touch(now_unix());
     }
 
+    pub fn set_credential_room(&mut self, room: Option<CredentialRoom>) {
+        self.data.meta.credential_room = room;
+        self.touch(now_unix());
+    }
+
     pub fn set_access_token(&mut self, access_token: String) {
         self.data.meta.access_token = Some(access_token);
         self.touch(now_unix());
@@ -1251,6 +1296,7 @@ impl Vault {
         self.data.meta.linked_language = None;
         self.data.meta.last_sync_at = None;
         self.data.meta.plan_max_credentials = None;
+        self.data.meta.credential_room = None;
         self.data.meta.linked_user_id = None;
         self.data.meta.client_policy = None;
         self.data.meta.last_server_check = None;

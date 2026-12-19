@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use shesh_core::dto::{
     AccountUnlinkedDto, AutolockDto, CodeDto, ConfigDto, CredentialInput, CredentialPatch, DataDto,
-    ExportDto, ImportItemDto, ImportParseDto, ImportResultDto, LinkDisconnectedDto, LinkPollDto,
-    LinkStartDto, LinkStatusDto, OtpauthFieldsDto, PendingLinkDto, PolicyStatusDto, StatusDto,
-    SyncReport,
+    DisconnectOutcome, DisconnectPreviewDto, ExportDto, ImportItemDto, ImportParseDto,
+    ImportResultDto, LinkPollDto, LinkStartDto, LinkStatusDto, OtpauthFieldsDto, PendingLinkDto,
+    PolicyStatusDto, StatusDto, SyncReport,
 };
 use shesh_core::install::InstallState;
 use shesh_core::{CoreError, HostConfig, Http, Reauth};
@@ -210,8 +210,16 @@ impl Core {
         self.0.link_status()
     }
 
-    pub fn link_disconnect(&self, http: Arc<dyn Http>) -> Result<LinkDisconnectedDto, CoreError> {
-        self.0.link_disconnect(http.as_ref())
+    pub fn disconnect_preview(&self) -> Result<DisconnectPreviewDto, CoreError> {
+        self.0.disconnect_preview()
+    }
+
+    pub fn disconnect(
+        &self,
+        http: Arc<dyn Http>,
+        accepted: DisconnectPreviewDto,
+    ) -> Result<DisconnectOutcome, CoreError> {
+        self.0.disconnect(http.as_ref(), accepted)
     }
 
     pub fn take_account_unlinked(&self) -> Result<Option<AccountUnlinkedDto>, CoreError> {

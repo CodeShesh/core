@@ -145,10 +145,14 @@ pub(crate) fn credential_quota_left(vault: &Vault) -> Option<usize> {
     if !vault.is_linked() {
         return None;
     }
-    crate::sync::credential_quota_remaining(
-        vault.list_credentials().len(),
-        vault.plan_max_credentials(),
-    )
+    let own = vault.own_credential_count();
+    match vault.credential_room() {
+        Some(room) => room.left(own),
+        None => crate::sync::credential_quota_remaining(
+            usize::try_from(own).unwrap_or(usize::MAX),
+            vault.plan_max_credentials(),
+        ),
+    }
 }
 
 fn refuse_locked_codes(vault: &Vault, now: u64) -> Result<(), CoreError> {
@@ -230,6 +234,7 @@ impl Core {
         if !changed {
             return Ok(out);
         }
+        next.count_local_change();
         commit(&mut state, next)?;
         Ok(out)
     }

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use rand::distributions::{Alphanumeric, DistString};
+use shesh_core::dto::DisconnectPreviewDto;
 use shesh_core::{ClientKind, DeviceInfo, HostConfig, Http, HttpError, HttpRequest, HttpResponse};
 use shesh_ffi::Core;
 
@@ -175,6 +176,21 @@ fn account_calls_without_a_link_send_nothing() {
     assert!(!core.heartbeat_tick(http.clone()));
     assert!(!core.link_status().unwrap().linked);
     assert_eq!(core.take_account_unlinked().unwrap(), None);
+    assert_eq!(core.disconnect_preview().unwrap_err().code(), "not_linked");
+    let accepted = DisconnectPreviewDto {
+        pending_changes: 0,
+        deleted: Vec::new(),
+        kept: Vec::new(),
+        deleted_count: 0,
+        kept_count: 0,
+        server_url: None,
+        transport_public_key: None,
+        local_changes: 0,
+    };
+    assert_eq!(
+        core.disconnect(http.clone(), accepted).unwrap_err().code(),
+        "not_linked"
+    );
     assert!(http.sent().is_empty());
 }
 
