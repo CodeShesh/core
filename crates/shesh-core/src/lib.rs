@@ -1,6 +1,7 @@
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();
 
+mod analytics;
 mod api;
 pub mod autolock;
 pub mod client;

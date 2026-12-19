@@ -6,6 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::analytics::{Analytics, Sender};
 use crate::api::{join, normalize_server, ApiClient, DEFAULT_SERVER_URL};
 use crate::dto::{
     AccountUnlinkedDto, AutolockDto, CodeDto, CollectionDto, ConfigDto, CredentialDto,
@@ -80,6 +81,7 @@ pub struct Core {
     host: HostConfig,
     vault_path: PathBuf,
     state: Mutex<State>,
+    analytics: Analytics,
 }
 
 fn now_unix() -> u64 {
@@ -216,6 +218,7 @@ impl Core {
     pub fn new(host: HostConfig) -> Core {
         Core {
             vault_path: host.vault_path(),
+            analytics: Analytics::new(&host.data_dir),
             host,
             state: Mutex::new(State::default()),
         }
@@ -964,7 +967,39 @@ impl Core {
         let mut dto: ConfigDto =
             serde_json::from_slice(&resp.body).map_err(|_| CoreError::new(CONFIG_FETCH_ERR))?;
         dto.from_server = base;
+        let _ = self
+            .analytics
+            .set_config(&dto.umami_url, &dto.umami_website_id);
         Ok(dto)
+    }
+
+    pub fn analytics_track(
+        &self,
+        name: String,
+        data: HashMap<String, u64>,
+        screen: String,
+    ) -> Result<(), CoreError> {
+        self.analytics.track(name, data, &screen)
+    }
+
+    pub fn analytics_flush(&self, http: &dyn Http) -> Result<(), CoreError> {
+        let install_id = self.install_state()?.install_id;
+        self.analytics.flush(
+            http,
+            &Sender {
+                client: self.host.client,
+                app_version: &self.host.app_version,
+                install_id,
+            },
+        )
+    }
+
+    pub fn analytics_set_enabled(&self, enabled: bool) -> Result<(), CoreError> {
+        self.analytics.set_enabled(enabled)
+    }
+
+    pub fn analytics_enabled(&self) -> Result<bool, CoreError> {
+        self.analytics.enabled()
     }
 }
 
