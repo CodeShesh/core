@@ -25,6 +25,23 @@ pub struct CredentialDto {
     pub is_shared: bool,
     pub shared_by: Option<String>,
     pub collection_ids: Vec<String>,
+    pub rejected: Vec<RejectedEditDto>,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditGroup {
+    Identity,
+    Folders,
+    Totp,
+}
+
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RejectedEditDto {
+    pub group: EditGroup,
+    pub code: String,
 }
 
 impl CredentialDto {
@@ -42,6 +59,14 @@ impl CredentialDto {
             is_shared: c.is_shared,
             shared_by: c.shared_by.clone(),
             collection_ids: c.collection_ids.clone(),
+            rejected: [
+                (EditGroup::Identity, &c.rejected.identity),
+                (EditGroup::Folders, &c.rejected.folders),
+                (EditGroup::Totp, &c.rejected.totp),
+            ]
+            .into_iter()
+            .filter_map(|(group, code)| code.clone().map(|code| RejectedEditDto { group, code }))
+            .collect(),
         }
     }
 }

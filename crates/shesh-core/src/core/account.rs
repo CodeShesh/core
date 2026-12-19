@@ -389,6 +389,41 @@ fn api_send_json_status(
     }
 }
 
+enum EditAnswer {
+    Applied,
+    Refused(PendingEdits, String),
+    Failed(HttpErr),
+}
+
+fn send_edit(
+    client: &ApiClient<'_>,
+    server: &str,
+    request: sync::EditRequest,
+    path: &str,
+    token: &str,
+    body: &serde_json::Value,
+    tp: &TransportCtx,
+) -> EditAnswer {
+    let method = match request {
+        sync::EditRequest::Put => "PUT",
+        sync::EditRequest::Rotate => "POST",
+    };
+    let (status, text) = match api_exchange(client, server, method, path, token, Some(body), tp) {
+        Ok(answer) => answer,
+        Err(e) => return EditAnswer::Failed(e),
+    };
+    if (200..300).contains(&status) {
+        return EditAnswer::Applied;
+    }
+    match classify_plain(client.kind(), status, &text) {
+        HttpErr::Other => match sync::edit_refusal(request, &text) {
+            Some((groups, code)) => EditAnswer::Refused(groups, code),
+            None => EditAnswer::Failed(HttpErr::Other),
+        },
+        failure => EditAnswer::Failed(failure),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum DeviceRevoke {
     Removed,
@@ -1648,6 +1683,7 @@ impl Core {
         let mut creates_answered: Vec<CreateAnswer> = Vec::new();
         let mut cred_tombstones_done: Vec<uuid::Uuid> = Vec::new();
         let mut cred_groups_sent: Vec<(Credential, PendingEdits)> = Vec::new();
+        let mut cred_refusals: Vec<(Credential, PendingEdits, String)> = Vec::new();
         for job in cred_jobs {
             if stop.is_some() {
                 break;
@@ -1713,42 +1749,45 @@ impl Core {
                     let mut groups = PendingEdits::default();
                     let calls = [
                         (
-                            "PUT",
-                            format!("{CREDENTIALS_ROUTE}/{}", server_id),
-                            plan.put,
-                        ),
-                        (
-                            "POST",
+                            sync::EditRequest::Rotate,
                             format!("{CREDENTIALS_ROUTE}/{}/rotate", server_id),
                             plan.rotate,
+                            PendingEdits {
+                                totp: true,
+                                ..PendingEdits::default()
+                            },
+                        ),
+                        (
+                            sync::EditRequest::Put,
+                            format!("{CREDENTIALS_ROUTE}/{}", server_id),
+                            plan.put,
+                            plan.put_groups,
                         ),
                     ];
-                    for (method, path, body) in calls {
+                    for (request, path, body, sending) in calls {
                         if stop.is_some() {
                             break;
                         }
                         let Some(body) = body else { continue };
-                        match api_send_json(
-                            &client,
-                            &server,
-                            method,
-                            &path,
-                            &token,
-                            Some(&body),
-                            &tp,
-                        ) {
-                            Ok(_) => {
-                                if method == "PUT" {
-                                    groups.identity = plan.put_groups.identity;
-                                    groups.folders = plan.put_groups.folders;
-                                } else {
-                                    groups.totp = true;
-                                }
+                        match send_edit(&client, &server, request, &path, &token, &body, &tp) {
+                            EditAnswer::Applied => {
+                                groups.identity |= sending.identity;
+                                groups.folders |= sending.folders;
+                                groups.totp |= sending.totp;
                                 report.pushed += 1;
                             }
-                            Err(e) => {
-                                stop =
-                                    self.run_failure(&op, &mut report, e, Some("cred_push_failed"))?
+                            EditAnswer::Refused(refused, code) => {
+                                cred_refusals.push((sent.as_ref().clone(), refused, code));
+                                break;
+                            }
+                            EditAnswer::Failed(e) => {
+                                stop = self.run_failure(
+                                    &op,
+                                    &mut report,
+                                    e,
+                                    Some("cred_push_failed"),
+                                )?;
+                                break;
                             }
                         }
                     }
@@ -1811,6 +1850,16 @@ impl Core {
                     .find(|c| c.id == sent.id && !c.deleted)
                 {
                     sync::clear_sent_groups(c, &sent, &groups);
+                }
+            }
+            for (sent, groups, code) in cred_refusals {
+                if let Some(c) = v
+                    .data_mut()
+                    .credentials
+                    .iter_mut()
+                    .find(|c| c.id == sent.id && !c.deleted)
+                {
+                    sync::reject_sent_groups(c, &sent, &groups, &code);
                 }
             }
             if let Some(me) = me {
@@ -2302,6 +2351,7 @@ mod tests {
             server_revision: Some(1),
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         }
     }
 
@@ -6668,5 +6718,437 @@ mod tests {
 
         assert_eq!(rotated.http.sent().len(), 3);
         assert_eq!(rotated.bodies.lock().unwrap()[0]["pin"], pin);
+    }
+
+    fn edited_code(
+        account: &Linked,
+        server_id: &str,
+        pending: PendingEdits,
+        rejected: crate::vault::RejectedEdits,
+    ) -> String {
+        let mut code = credential("Synced", Some(server_id.to_string()), false);
+        code.pending = pending;
+        code.rejected = rejected;
+        let mut id = None;
+        account
+            .core
+            .edit(|v| {
+                id = Some(v.add_credential(code));
+                Ok(((), true))
+            })
+            .unwrap();
+        id.unwrap().to_string()
+    }
+
+    fn editing(
+        account: &Linked,
+        server_id: &str,
+        edit_answer: impl Fn(&HttpRequest) -> (u16, Value) + Send + Sync + 'static,
+    ) -> FakeHttp {
+        let wire = account.wire.clone();
+        let row = server_credential(server_id, "Synced before");
+        FakeHttp::answering(move |req| {
+            let path = path_of(req);
+            let (status, body) = if path == wire.kind.sync_route() {
+                (200, pull_body(vec![row.clone()]))
+            } else if path == ME_ROUTE {
+                (200, json!({}))
+            } else {
+                edit_answer(req)
+            };
+            Ok(wire.sealed(req, status, &body))
+        })
+    }
+
+    fn accepting(account: &Linked, server_id: &str) -> FakeHttp {
+        editing(account, server_id, |_| (200, json!({})))
+    }
+
+    fn rotate_line(server_id: &str) -> String {
+        format!("POST {CREDENTIALS_ROUTE}/{server_id}/rotate")
+    }
+
+    fn put_line(server_id: &str) -> String {
+        format!("PUT {CREDENTIALS_ROUTE}/{server_id}")
+    }
+
+    fn sync_line() -> String {
+        format!("GET {}", ClientKind::Desktop.sync_route())
+    }
+
+    fn me_line() -> String {
+        format!("GET {ME_ROUTE}")
+    }
+
+    fn renamed_with_a_new_secret() -> PendingEdits {
+        PendingEdits {
+            identity: true,
+            totp: true,
+            ..PendingEdits::default()
+        }
+    }
+
+    fn rejected_shown(core: &Core, id: &str) -> Vec<crate::dto::RejectedEditDto> {
+        core.list_data()
+            .unwrap()
+            .credentials
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .rejected
+    }
+
+    fn rejected_with(group: crate::dto::EditGroup, code: &str) -> Vec<crate::dto::RejectedEditDto> {
+        vec![crate::dto::RejectedEditDto {
+            group,
+            code: code.to_string(),
+        }]
+    }
+
+    fn secret_rejected(code: &str) -> crate::vault::RejectedEdits {
+        crate::vault::RejectedEdits {
+            totp: Some(code.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_edit_sends_the_new_secret_before_the_new_name() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            renamed_with_a_new_secret(),
+            Default::default(),
+        );
+        let http = accepting(&account, &server_id);
+
+        let report = account.core.sync_now(&http, false).unwrap();
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(
+            sent_lines(&http),
+            [
+                sync_line(),
+                rotate_line(&server_id),
+                put_line(&server_id),
+                me_line()
+            ]
+        );
+        assert_eq!(
+            stored(&account.core, &id).unwrap().pending,
+            PendingEdits::default()
+        );
+    }
+
+    #[test]
+    fn no_name_is_sent_while_the_secret_change_is_pending_or_rejected() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            renamed_with_a_new_secret(),
+            Default::default(),
+        );
+        let failing = editing(&account, &server_id, |_| (503, json!({ "detail": "busy" })));
+
+        let report = account.core.sync_now(&failing, false).unwrap();
+
+        assert_eq!(report.errors, ["cred_push_failed"]);
+        assert_eq!(
+            sent_lines(&failing),
+            [sync_line(), rotate_line(&server_id), me_line()]
+        );
+        let kept = stored(&account.core, &id).unwrap();
+        assert_eq!(kept.pending, renamed_with_a_new_secret());
+        assert!(kept.rejected.is_empty());
+
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        edited_code(
+            &account,
+            &server_id,
+            renamed_with_a_new_secret(),
+            secret_rejected("invalid_base32_secret"),
+        );
+        let http = accepting(&account, &server_id);
+
+        account.core.sync_now(&http, false).unwrap();
+
+        assert_eq!(sent_lines(&http), [sync_line(), me_line()]);
+    }
+
+    #[test]
+    fn a_known_refusal_code_marks_its_group_rejected_and_the_run_goes_on() {
+        let cases = [
+            (
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                },
+                "POST",
+                400,
+                "invalid_base32_secret",
+                crate::dto::EditGroup::Totp,
+            ),
+            (
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                },
+                "POST",
+                403,
+                "vault_credential_read_only",
+                crate::dto::EditGroup::Totp,
+            ),
+            (
+                PendingEdits {
+                    identity: true,
+                    ..PendingEdits::default()
+                },
+                "PUT",
+                403,
+                "vault_credential_label_read_only",
+                crate::dto::EditGroup::Identity,
+            ),
+        ];
+        for (pending, refused_method, status, detail, group) in cases {
+            let account = linked(ClientKind::Desktop);
+            let server_id = random_id();
+            let id = edited_code(&account, &server_id, pending.clone(), Default::default());
+            let http = editing(&account, &server_id, move |req| {
+                if req.method == refused_method {
+                    (status, json!({ "detail": detail }))
+                } else {
+                    (200, json!({}))
+                }
+            });
+
+            let report = account.core.sync_now(&http, false).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new(), "{detail}");
+            assert_eq!(sent_lines(&http).last(), Some(&me_line()), "{detail}");
+            assert_eq!(
+                rejected_shown(&account.core, &id),
+                rejected_with(group, detail),
+                "{detail}"
+            );
+            assert_eq!(stored(&account.core, &id).unwrap().pending, pending);
+        }
+    }
+
+    #[test]
+    fn a_validation_answer_rejects_the_group_of_the_field_it_names() {
+        let cases = [
+            ("PUT", "label", crate::dto::EditGroup::Identity),
+            ("POST", "digits", crate::dto::EditGroup::Totp),
+        ];
+        for (refused_method, field, group) in cases {
+            let account = linked(ClientKind::Desktop);
+            let server_id = random_id();
+            let pending = if refused_method == "PUT" {
+                PendingEdits {
+                    identity: true,
+                    ..PendingEdits::default()
+                }
+            } else {
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                }
+            };
+            let id = edited_code(&account, &server_id, pending, Default::default());
+            let http = editing(&account, &server_id, move |req| {
+                assert_eq!(req.method, refused_method);
+                (
+                    422,
+                    json!({ "detail": [{
+                        "loc": ["body", field],
+                        "msg": "Value error",
+                        "type": "value_error",
+                    }] }),
+                )
+            });
+
+            account.core.sync_now(&http, false).unwrap();
+
+            assert_eq!(
+                rejected_shown(&account.core, &id),
+                rejected_with(group, crate::sync::INVALID_VALUE_ERR),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_answer_to_an_edit_is_retried() {
+        let answers = [
+            (400, json!({ "detail": "unknown_refusal" })),
+            (403, json!({ "detail": "not_allowed_to_manage_collection" })),
+            (404, json!({ "detail": "credential_not_found" })),
+            (409, json!({ "detail": "org_vault_locked" })),
+            (
+                422,
+                json!({ "detail": [{ "loc": ["body"], "msg": "m", "type": "t" }] }),
+            ),
+            (429, json!({ "detail": "too_many_requests" })),
+            (500, json!({ "detail": "internal_error" })),
+            (502, json!("bad gateway")),
+        ];
+        for (status, body) in answers {
+            let account = linked(ClientKind::Desktop);
+            let server_id = random_id();
+            let id = edited_code(
+                &account,
+                &server_id,
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                },
+                Default::default(),
+            );
+            let refusing = editing(&account, &server_id, move |_| (status, body.clone()));
+            account.core.sync_now(&refusing, false).unwrap();
+            assert!(rejected_shown(&account.core, &id).is_empty(), "{status}");
+
+            let http = accepting(&account, &server_id);
+            account.core.sync_now(&http, true).unwrap();
+
+            assert_eq!(
+                sent_lines(&http),
+                [sync_line(), rotate_line(&server_id), me_line()],
+                "{status}"
+            );
+            assert_eq!(
+                stored(&account.core, &id).unwrap().pending,
+                PendingEdits::default()
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejection_survives_a_restart_and_a_pull_and_is_not_retried() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            renamed_with_a_new_secret(),
+            Default::default(),
+        );
+        let refusing = editing(&account, &server_id, |_| {
+            (400, json!({ "detail": "invalid_base32_secret" }))
+        });
+        account.core.sync_now(&refusing, false).unwrap();
+        assert_eq!(
+            sent_lines(&refusing),
+            [sync_line(), rotate_line(&server_id), me_line()]
+        );
+
+        let restarted = reopened(&account);
+        let expected = rejected_with(crate::dto::EditGroup::Totp, "invalid_base32_secret");
+        assert_eq!(rejected_shown(&restarted, &id), expected);
+
+        let http = accepting(&account, &server_id);
+        restarted.sync_now(&http, true).unwrap();
+
+        assert_eq!(sent_lines(&http), [sync_line(), me_line()]);
+        assert_eq!(rejected_shown(&restarted, &id), expected);
+        assert_eq!(rejected_shown(&reopened(&account), &id), expected);
+    }
+
+    #[test]
+    fn the_next_user_edit_of_a_rejected_group_clears_it() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            PendingEdits {
+                folders: true,
+                totp: true,
+                ..PendingEdits::default()
+            },
+            crate::vault::RejectedEdits {
+                folders: Some("invalid_value".into()),
+                totp: Some("invalid_base32_secret".into()),
+                ..Default::default()
+            },
+        );
+
+        account
+            .core
+            .credential_update(
+                id.clone(),
+                CredentialPatch {
+                    label: Some("Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rejected_shown(&account.core, &id).len(), 2);
+
+        account
+            .core
+            .credentials_bulk_folder(
+                vec![id.clone()],
+                Some(account.core.folder_add("Work".into()).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            rejected_shown(&account.core, &id),
+            rejected_with(crate::dto::EditGroup::Totp, "invalid_base32_secret")
+        );
+
+        account
+            .core
+            .credential_update(
+                id.clone(),
+                CredentialPatch {
+                    secret_base32: Some(secret()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(rejected_shown(&account.core, &id).is_empty());
+
+        let http = accepting(&account, &server_id);
+        account.core.sync_now(&http, false).unwrap();
+        assert!(sent_lines(&http).contains(&rotate_line(&server_id)));
+    }
+
+    #[test]
+    fn a_refusal_rejects_nothing_when_the_value_changed_after_the_send() {
+        let account = linked(ClientKind::Desktop);
+        let server_id = random_id();
+        let id = edited_code(
+            &account,
+            &server_id,
+            PendingEdits {
+                totp: true,
+                ..PendingEdits::default()
+            },
+            Default::default(),
+        );
+        let (core, local) = (Arc::clone(&account.core), id.clone());
+        let http = editing(&account, &server_id, move |_| {
+            core.credential_update(
+                local.clone(),
+                CredentialPatch {
+                    secret_base32: Some(secret()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (400, json!({ "detail": "invalid_base32_secret" }))
+        });
+
+        account.core.sync_now(&http, false).unwrap();
+
+        let kept = stored(&account.core, &id).unwrap();
+        assert!(kept.rejected.is_empty());
+        assert!(kept.pending.totp);
     }
 }

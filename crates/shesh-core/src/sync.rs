@@ -139,29 +139,20 @@ pub fn compose_site_label(name: &str, account: Option<&str>) -> String {
     }
 }
 
-pub fn normalize_site_labels(data: &mut VaultData) -> usize {
-    let mut normalized = 0;
-    for c in data.credentials.iter_mut() {
-        if c.deleted || c.server_id.is_none() {
-            continue;
-        }
-        if c.account.as_deref().is_some_and(|a| !a.trim().is_empty()) {
-            continue;
-        }
-        if let Some((name, account)) = split_site_label(&c.label) {
-            c.label = name;
-            c.account = Some(account);
-            normalized += 1;
-        }
+fn server_identity(sc: &ServerCredential) -> (String, Option<String>) {
+    if sc.account.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+        return (sc.label.clone(), sc.account.clone());
     }
-    normalized
+    match split_site_label(&sc.label) {
+        Some((name, account)) => (name, Some(account)),
+        None => (sc.label.clone(), sc.account.clone()),
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PullStats {
     pub pulled: usize,
     pub deleted: usize,
-    pub normalized: usize,
 }
 
 pub fn merge_pull(
@@ -318,8 +309,6 @@ pub fn merge_pull(
         }
     }
 
-    stats.normalized = normalize_site_labels(data);
-
     stats
 }
 
@@ -340,8 +329,9 @@ fn merge_known_credential(
     clear_pending_the_server_already_has(local, sc, &mapped_folders);
     if server_changed {
         if !local.pending.identity {
-            local.label = sc.label.clone();
-            local.account = sc.account.clone();
+            if compose_site_label(&local.label, local.account.as_deref()) != sc.label {
+                (local.label, local.account) = server_identity(sc);
+            }
             local.logo = sc.logo.clone();
         }
         if !local.pending.folders {
@@ -359,10 +349,11 @@ fn merge_known_credential(
 }
 
 fn server_copy(sc: &ServerCredential, mapped_folders: Vec<Uuid>, now: i64) -> Credential {
+    let (label, account) = server_identity(sc);
     Credential {
         id: Uuid::new_v4(),
-        label: sc.label.clone(),
-        account: sc.account.clone(),
+        label,
+        account,
         secret_base32: sc.secret_base32.clone(),
         algorithm: sc.algorithm.clone(),
         digits: sc.digits,
@@ -379,6 +370,7 @@ fn server_copy(sc: &ServerCredential, mapped_folders: Vec<Uuid>, now: i64) -> Cr
         server_revision: Some(sc.revision),
         pending: PendingEdits::default(),
         create_attempt: None,
+        rejected: Default::default(),
     }
 }
 
@@ -552,9 +544,13 @@ pub fn plan_credential_update(
         .iter()
         .filter_map(|fid| folder_server_ids.get(fid).map(String::as_str))
         .collect();
+    let rejected = c.rejected.groups();
     let put_groups = PendingEdits {
-        identity: c.pending.identity,
-        folders: c.pending.folders && mapped.len() == c.folder_ids.len(),
+        identity: c.pending.identity && !rejected.identity && !rejected.totp,
+        folders: c.pending.folders
+            && !rejected.folders
+            && !rejected.totp
+            && mapped.len() == c.folder_ids.len(),
         totp: false,
     };
     let put = (put_groups.identity || put_groups.folders).then(|| {
@@ -568,7 +564,7 @@ pub fn plan_credential_update(
         }
         body
     });
-    let rotate = c.pending.totp.then(|| {
+    let rotate = (c.pending.totp && !rejected.totp).then(|| {
         serde_json::json!({
             "secret_base32": normalized_secret(&c.secret_base32),
             "algorithm": c.algorithm.to_ascii_uppercase(),
@@ -580,6 +576,80 @@ pub fn plan_credential_update(
         put,
         put_groups,
         rotate,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditRequest {
+    Put,
+    Rotate,
+}
+
+pub const INVALID_VALUE_ERR: &str = "invalid_value";
+
+const PUT_REFUSALS: [&str; 1] = ["vault_credential_label_read_only"];
+
+const ROTATE_REFUSALS: [&str; 5] = [
+    "vault_credential_read_only",
+    "invalid_base32_secret",
+    "invalid_totp_period",
+    "not_allowed_to_share_vault_codes",
+    "not_allowed_to_edit_collection",
+];
+
+impl EditRequest {
+    fn refuses_with(self, code: &str) -> Option<PendingEdits> {
+        let (codes, group) = match self {
+            EditRequest::Put => (
+                &PUT_REFUSALS[..],
+                PendingEdits {
+                    identity: true,
+                    ..PendingEdits::default()
+                },
+            ),
+            EditRequest::Rotate => (
+                &ROTATE_REFUSALS[..],
+                PendingEdits {
+                    totp: true,
+                    ..PendingEdits::default()
+                },
+            ),
+        };
+        codes.contains(&code).then_some(group)
+    }
+
+    fn mark_field(self, field: &str, groups: &mut PendingEdits) {
+        match (self, field) {
+            (EditRequest::Put, "label" | "logo") => groups.identity = true,
+            (EditRequest::Put, "folder_ids") => groups.folders = true,
+            (EditRequest::Rotate, "secret_base32" | "algorithm" | "digits" | "period") => {
+                groups.totp = true
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn edit_refusal(request: EditRequest, body: &str) -> Option<(PendingEdits, String)> {
+    let answer: serde_json::Value = serde_json::from_str(body).ok()?;
+    match &answer["detail"] {
+        serde_json::Value::String(code) => request
+            .refuses_with(code)
+            .map(|groups| (groups, code.clone())),
+        serde_json::Value::Array(items) => {
+            let mut groups = PendingEdits::default();
+            for item in items {
+                if item["loc"][0] == "body" {
+                    if let Some(field) = item["loc"][1].as_str() {
+                        request.mark_field(field, &mut groups);
+                    }
+                }
+            }
+            groups
+                .any()
+                .then(|| (groups, INVALID_VALUE_ERR.to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -626,22 +696,41 @@ pub fn forget_unsettled_deletions(data: &mut VaultData) {
         .retain(|c| !(c.deleted && c.server_id.is_none()));
 }
 
+pub fn unchanged_since_sent(
+    c: &Credential,
+    sent: &Credential,
+    groups: &PendingEdits,
+) -> PendingEdits {
+    PendingEdits {
+        identity: groups.identity
+            && c.label == sent.label
+            && c.account == sent.account
+            && c.logo == sent.logo,
+        folders: groups.folders && c.folder_ids == sent.folder_ids,
+        totp: groups.totp
+            && normalized_secret(&c.secret_base32) == normalized_secret(&sent.secret_base32)
+            && c.algorithm == sent.algorithm
+            && c.digits == sent.digits
+            && c.period == sent.period,
+    }
+}
+
 pub fn clear_sent_groups(c: &mut Credential, sent: &Credential, groups: &PendingEdits) {
-    if groups.identity && c.label == sent.label && c.account == sent.account && c.logo == sent.logo
-    {
-        c.pending.identity = false;
-    }
-    if groups.folders && c.folder_ids == sent.folder_ids {
-        c.pending.folders = false;
-    }
-    if groups.totp
-        && normalized_secret(&c.secret_base32) == normalized_secret(&sent.secret_base32)
-        && c.algorithm == sent.algorithm
-        && c.digits == sent.digits
-        && c.period == sent.period
-    {
-        c.pending.totp = false;
-    }
+    let unchanged = unchanged_since_sent(c, sent, groups);
+    c.pending.identity &= !unchanged.identity;
+    c.pending.folders &= !unchanged.folders;
+    c.pending.totp &= !unchanged.totp;
+    c.rejected.keep_only(&c.pending);
+}
+
+pub fn reject_sent_groups(
+    c: &mut Credential,
+    sent: &Credential,
+    groups: &PendingEdits,
+    code: &str,
+) {
+    let unchanged = unchanged_since_sent(c, sent, groups);
+    c.rejected.reject(&unchanged, code);
 }
 
 fn clear_pending_the_server_already_has(
@@ -664,6 +753,7 @@ fn clear_pending_the_server_already_has(
     if totp_set_matches(local, sc) {
         local.pending.totp = false;
     }
+    local.rejected.keep_only(&local.pending);
 }
 
 pub fn totp_set_matches(local: &Credential, sc: &ServerCredential) -> bool {
@@ -1173,6 +1263,7 @@ mod tests {
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         }
     }
 
@@ -1975,6 +2066,7 @@ mod tests {
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         });
         vault.remove_folder(fid).unwrap();
         assert_eq!(vault.list_credentials().len(), 1);
@@ -2104,8 +2196,7 @@ mod tests {
             credentials: vec![server_cred(1, "Amazon (dana@example.test)", 100)],
             ..Default::default()
         };
-        let stats = merge_pull(&mut data, &resp, 500, 400);
-        assert_eq!(stats.normalized, 1);
+        merge_pull(&mut data, &resp, 500, 400);
         assert_eq!(data.credentials[0].label, "Amazon");
         assert_eq!(
             data.credentials[0].account.as_deref(),
@@ -2114,25 +2205,62 @@ mod tests {
         assert!(!data.credentials[0].pending.any());
     }
 
-    #[test]
-    fn pull_splits_labels_already_stored_by_an_older_version() {
-        let mut data = empty_data();
-        data.credentials
-            .push(local_cred("Amazon (dana@example.test)", Some(1), 100));
-        let resp = SyncPullResponse {
-            policy: None,
-            folders: vec![],
-            credentials: vec![server_cred(1, "Amazon (dana@example.test)", 100)],
+    fn aws_prod_pull(revision: i64) -> SyncPullResponse {
+        SyncPullResponse {
+            credentials: vec![ServerCredential {
+                revision,
+                ..server_cred(1, "AWS (prod)", 100)
+            }],
             ..Default::default()
-        };
-        let stats = merge_pull(&mut data, &resp, 500, 400);
-        assert_eq!(stats.pulled, 0);
-        assert_eq!(stats.normalized, 1);
-        assert_eq!(data.credentials[0].label, "Amazon");
-        assert_eq!(
-            data.credentials[0].account.as_deref(),
-            Some("dana@example.test")
-        );
+        }
+    }
+
+    fn known_code(label: &str, revision: i64) -> VaultData {
+        let mut data = empty_data();
+        let mut known = local_cred(label, Some(1), 100);
+        known.server_revision = Some(revision);
+        data.credentials.push(known);
+        data
+    }
+
+    fn identity_of(data: &VaultData) -> (&str, Option<&str>) {
+        let c = &data.credentials[0];
+        (c.label.as_str(), c.account.as_deref())
+    }
+
+    #[test]
+    fn a_known_code_named_like_a_site_label_keeps_its_fields_through_a_pull() {
+        for revision in [1, 2] {
+            let mut data = known_code("AWS (prod)", 1);
+
+            merge_pull(&mut data, &aws_prod_pull(revision), 500, 400);
+
+            assert_eq!(identity_of(&data), ("AWS (prod)", None), "{revision}");
+            assert!(!data.credentials[0].pending.any());
+        }
+    }
+
+    #[test]
+    fn a_new_code_with_a_site_label_is_split() {
+        let mut data = empty_data();
+
+        merge_pull(&mut data, &aws_prod_pull(1), 500, 400);
+
+        assert_eq!(identity_of(&data), ("AWS", Some("prod")));
+        assert!(!data.credentials[0].pending.any());
+    }
+
+    #[test]
+    fn a_changed_server_label_is_split_only_without_a_pending_local_identity_edit() {
+        let mut data = known_code("AWS", 1);
+        merge_pull(&mut data, &aws_prod_pull(2), 500, 400);
+        assert_eq!(identity_of(&data), ("AWS", Some("prod")));
+
+        let mut data = known_code("Billing (ops)", 1);
+        data.credentials[0].pending.identity = true;
+        merge_pull(&mut data, &aws_prod_pull(2), 500, 400);
+        assert_eq!(identity_of(&data), ("Billing (ops)", None));
+        assert!(data.credentials[0].pending.identity);
     }
 
     #[test]
@@ -2147,8 +2275,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let stats = merge_pull(&mut data, &resp, 500, 400);
-        assert_eq!(stats.normalized, 0);
+        merge_pull(&mut data, &resp, 500, 400);
         assert_eq!(data.credentials[0].label, "Amazon (something else)");
         assert_eq!(
             data.credentials[0].account.as_deref(),
@@ -2165,8 +2292,7 @@ mod tests {
             credentials: vec![server_cred(1, "Amazon (old)", 200)],
             ..Default::default()
         };
-        let stats = merge_pull(&mut data, &resp, 500, 400);
-        assert_eq!(stats.normalized, 0);
+        merge_pull(&mut data, &resp, 500, 400);
         assert_eq!(
             data.credentials[0].account.as_deref(),
             Some("typed@example.com")
@@ -2178,30 +2304,9 @@ mod tests {
         let mut data = empty_data();
         data.credentials
             .push(local_cred("My Bank (branch 12)", None, 100));
-        let stats = merge_pull(&mut data, &SyncPullResponse::default(), 500, 400);
-        assert_eq!(stats.normalized, 0);
+        merge_pull(&mut data, &SyncPullResponse::default(), 500, 400);
         assert_eq!(data.credentials[0].label, "My Bank (branch 12)");
         assert!(data.credentials[0].account.is_none());
-    }
-
-    #[test]
-    fn normalization_skips_tombstones() {
-        let mut data = empty_data();
-        let mut tomb = local_cred("Amazon (me@example.com)", Some(1), 100);
-        tomb.deleted = true;
-        data.credentials.push(tomb);
-        assert_eq!(normalize_site_labels(&mut data), 0);
-        assert_eq!(data.credentials[0].label, "Amazon (me@example.com)");
-    }
-
-    #[test]
-    fn normalization_is_idempotent() {
-        let mut data = empty_data();
-        data.credentials
-            .push(local_cred("Amazon (me@example.com)", Some(1), 100));
-        assert_eq!(normalize_site_labels(&mut data), 1);
-        assert_eq!(normalize_site_labels(&mut data), 0);
-        assert_eq!(data.credentials[0].label, "Amazon");
     }
 
     #[test]
@@ -2224,7 +2329,6 @@ mod tests {
         let last_sync = 500;
 
         let stats = merge_pull(&mut data, &resp, 600, last_sync);
-        assert_eq!(stats.normalized, 0);
         assert_eq!(stats.pulled, 0);
         assert!(
             plan_credential_push(&data, &HashSet::new()).is_empty(),
@@ -3909,5 +4013,187 @@ mod tests {
         let plan = sync_plan(&data, &server);
 
         assert_eq!(plan, vec![update_of(&data.folders[0])]);
+    }
+
+    fn pending_edit(pending: PendingEdits, rejected: crate::vault::RejectedEdits) -> Credential {
+        let mut c = local_cred("Mine", Some(1), 100);
+        c.pending = pending;
+        c.rejected = rejected;
+        c
+    }
+
+    fn every_group() -> PendingEdits {
+        PendingEdits {
+            identity: true,
+            folders: true,
+            totp: true,
+        }
+    }
+
+    #[test]
+    fn a_rejected_secret_change_holds_back_the_name_and_a_rejected_group_is_not_sent() {
+        let pending = plan_credential_update(
+            &pending_edit(every_group(), Default::default()),
+            &HashMap::new(),
+        );
+        assert!(pending.rotate.is_some() && pending.put.is_some());
+
+        let secret_rejected = plan_credential_update(
+            &pending_edit(
+                every_group(),
+                crate::vault::RejectedEdits {
+                    totp: Some("invalid_base32_secret".into()),
+                    ..Default::default()
+                },
+            ),
+            &HashMap::new(),
+        );
+        assert!(secret_rejected.rotate.is_none() && secret_rejected.put.is_none());
+
+        let name_rejected = plan_credential_update(
+            &pending_edit(
+                every_group(),
+                crate::vault::RejectedEdits {
+                    identity: Some("vault_credential_label_read_only".into()),
+                    ..Default::default()
+                },
+            ),
+            &HashMap::new(),
+        );
+        assert!(name_rejected.rotate.is_some());
+        assert_eq!(
+            name_rejected.put,
+            Some(serde_json::json!({ "folder_ids": [] }))
+        );
+    }
+
+    #[test]
+    fn only_the_known_codes_of_each_route_are_permanent() {
+        let identity = PendingEdits {
+            identity: true,
+            ..PendingEdits::default()
+        };
+        let totp = PendingEdits {
+            totp: true,
+            ..PendingEdits::default()
+        };
+        let detail = |code: &str| serde_json::json!({ "detail": code }).to_string();
+        assert_eq!(
+            edit_refusal(
+                EditRequest::Put,
+                &detail("vault_credential_label_read_only")
+            ),
+            Some((identity, "vault_credential_label_read_only".to_string()))
+        );
+        for code in ROTATE_REFUSALS {
+            assert_eq!(
+                edit_refusal(EditRequest::Rotate, &detail(code)),
+                Some((totp.clone(), code.to_string()))
+            );
+            assert_eq!(edit_refusal(EditRequest::Put, &detail(code)), None);
+        }
+        for code in ["Not found", "credential_not_found", "org_vault_locked", "x"] {
+            assert_eq!(edit_refusal(EditRequest::Rotate, &detail(code)), None);
+            assert_eq!(edit_refusal(EditRequest::Put, &detail(code)), None);
+        }
+        assert_eq!(edit_refusal(EditRequest::Put, "not json"), None);
+    }
+
+    #[test]
+    fn a_validation_list_is_assigned_to_the_groups_of_the_fields_it_names() {
+        let invalid = |locs: serde_json::Value| {
+            let items: Vec<serde_json::Value> = locs
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|loc| serde_json::json!({ "loc": loc, "msg": "m", "type": "t" }))
+                .collect();
+            serde_json::json!({ "detail": items }).to_string()
+        };
+        let groups = |request, locs| edit_refusal(request, &invalid(locs)).map(|(g, _)| g);
+
+        assert_eq!(
+            groups(EditRequest::Put, serde_json::json!([["body", "logo"]])),
+            Some(PendingEdits {
+                identity: true,
+                ..PendingEdits::default()
+            })
+        );
+        assert_eq!(
+            groups(
+                EditRequest::Put,
+                serde_json::json!([["body", "folder_ids", 0], ["path", "credential_id"]])
+            ),
+            Some(PendingEdits {
+                folders: true,
+                ..PendingEdits::default()
+            })
+        );
+        assert_eq!(
+            groups(
+                EditRequest::Put,
+                serde_json::json!([["body", "label"], ["body", "folder_ids"]])
+            ),
+            Some(PendingEdits {
+                identity: true,
+                folders: true,
+                totp: false,
+            })
+        );
+        assert_eq!(
+            groups(EditRequest::Rotate, serde_json::json!([["body", "period"]])),
+            Some(PendingEdits {
+                totp: true,
+                ..PendingEdits::default()
+            })
+        );
+        for unassignable in [
+            serde_json::json!([["body"]]),
+            serde_json::json!([["path", "credential_id"]]),
+            serde_json::json!([["body", "secret_base32"]]),
+        ] {
+            assert_eq!(groups(EditRequest::Put, unassignable), None);
+        }
+        assert_eq!(
+            edit_refusal(
+                EditRequest::Put,
+                &invalid(serde_json::json!([["body", "label"]]))
+            )
+            .map(|(_, code)| code),
+            Some(INVALID_VALUE_ERR.to_string())
+        );
+    }
+
+    #[test]
+    fn a_rejection_lasts_only_while_its_group_is_pending() {
+        let mut data = empty_data();
+        let mut c = pending_edit(
+            PendingEdits {
+                identity: true,
+                totp: true,
+                ..PendingEdits::default()
+            },
+            crate::vault::RejectedEdits {
+                identity: Some("vault_credential_label_read_only".into()),
+                totp: Some("invalid_base32_secret".into()),
+                ..Default::default()
+            },
+        );
+        c.server_revision = Some(0);
+        data.credentials.push(c);
+        let resp = SyncPullResponse {
+            credentials: vec![ServerCredential {
+                secret_base32: "other".into(),
+                ..server_cred(1, "Mine", 100)
+            }],
+            ..Default::default()
+        };
+
+        merge_pull(&mut data, &resp, 500, 400);
+
+        let c = &data.credentials[0];
+        assert!(!c.pending.identity && c.pending.totp);
+        assert_eq!(c.rejected.identity, None);
+        assert_eq!(c.rejected.totp.as_deref(), Some("invalid_base32_secret"));
     }
 }

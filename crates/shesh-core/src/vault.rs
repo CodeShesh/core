@@ -95,6 +95,64 @@ pub struct Credential {
     pub pending: PendingEdits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_attempt: Option<CreateAttempt>,
+    #[serde(default, skip_serializing_if = "RejectedEdits::is_empty")]
+    pub rejected: RejectedEdits,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RejectedEdits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+}
+
+impl RejectedEdits {
+    pub fn is_empty(&self) -> bool {
+        self.identity.is_none() && self.folders.is_none() && self.totp.is_none()
+    }
+
+    pub fn groups(&self) -> PendingEdits {
+        PendingEdits {
+            identity: self.identity.is_some(),
+            folders: self.folders.is_some(),
+            totp: self.totp.is_some(),
+        }
+    }
+
+    pub fn reject(&mut self, groups: &PendingEdits, code: &str) {
+        for (group, slot) in [
+            (groups.identity, &mut self.identity),
+            (groups.folders, &mut self.folders),
+            (groups.totp, &mut self.totp),
+        ] {
+            if group {
+                *slot = Some(code.to_string());
+            }
+        }
+    }
+
+    pub fn keep_only(&mut self, pending: &PendingEdits) {
+        for (still_pending, slot) in [
+            (pending.identity, &mut self.identity),
+            (pending.folders, &mut self.folders),
+            (pending.totp, &mut self.totp),
+        ] {
+            if !still_pending {
+                *slot = None;
+            }
+        }
+    }
+
+    fn forget(&mut self, edited: &PendingEdits) {
+        self.keep_only(&PendingEdits {
+            identity: !edited.identity,
+            folders: !edited.folders,
+            totp: !edited.totp,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -860,6 +918,9 @@ impl Vault {
         let before = cred.clone();
         mutate(cred);
         cred.id = id;
+        let mut edited = PendingEdits::default();
+        edited.record_changes(&before, cred);
+        cred.rejected.forget(&edited);
         let mut pending = cred.pending.clone();
         pending.record_changes(&before, cred);
         cred.pending = pending;
@@ -908,6 +969,7 @@ impl Vault {
                 }
             }
             cred.pending.folders = true;
+            cred.rejected.folders = None;
             cred.updated_at = now;
             changed += 1;
         }
@@ -1269,6 +1331,7 @@ mod tests {
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         }
     }
 

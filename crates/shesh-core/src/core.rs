@@ -462,6 +462,7 @@ impl Core {
                 server_revision: None,
                 pending: PendingEdits::default(),
                 create_attempt: None,
+                rejected: Default::default(),
             };
             let id = vault.add_credential(cred);
             Ok((id.to_string(), true))
@@ -1087,6 +1088,7 @@ pub(crate) fn import_into_vault(
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         };
         vault.add_credential(cred);
         imported += 1;
@@ -1143,6 +1145,7 @@ mod import_export_tests {
             server_revision: None,
             pending: PendingEdits::default(),
             create_attempt: None,
+            rejected: Default::default(),
         }
     }
 
@@ -2396,9 +2399,18 @@ mod tests {
                 "label",
                 "logo",
                 "period",
+                "rejected",
                 "server_id",
                 "shared_by"
             ]
+        );
+        assert_eq!(
+            serde_json::to_value(crate::dto::RejectedEditDto {
+                group: crate::dto::EditGroup::Totp,
+                code: "invalid_value".into(),
+            })
+            .unwrap(),
+            serde_json::json!({ "group": "totp", "code": "invalid_value" })
         );
         assert!(Uuid::parse_str(data["credentials"][0]["id"].as_str().unwrap()).is_ok());
         assert_eq!(keys(&data["folders"][0]), ["id", "name", "position"]);
