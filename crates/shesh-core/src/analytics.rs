@@ -232,8 +232,8 @@ impl Analytics {
                 umami_website_id: website_id.trim().to_string(),
                 ..inner.stored.clone()
             };
+            inner.stored = next.clone();
             if inner.file_unreadable {
-                inner.stored = next;
                 return Ok(());
             }
             self.save(inner, next)
@@ -872,6 +872,19 @@ mod tests {
         let http = recorder();
         reopened.analytics_flush(&http).unwrap();
         assert_eq!(http.sent()[0].url, format!("{UMAMI}/api/send"));
+    }
+
+    #[test]
+    fn a_withdrawn_config_stops_sending_even_when_its_save_fails() {
+        let s = configured(ClientKind::Desktop);
+
+        save_faults::fail_once_at(SavedFile::Analytics, SaveStep::Write);
+        s.core.fetch_config(&config_answer("", "")).unwrap();
+        track(&s.core, "app_opened", &[]);
+        let http = recorder();
+        s.core.analytics_flush(&http).unwrap();
+
+        assert!(http.sent().is_empty());
     }
 
     fn opted_out_file(website: &str) -> Vec<u8> {
