@@ -27,5 +27,5 @@ shesh-core = { path = "../shesh-core", version = "0.1.0", features = ["ffi"] }
 uniffi = "0.33.0"
 
 [dev-dependencies]
-rand = "0.8"
+rand = "0.10"
 tempfile = "3"
