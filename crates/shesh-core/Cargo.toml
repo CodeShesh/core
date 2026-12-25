@@ -22,7 +22,7 @@ aes-gcm = "0.11"
 # drops the PHC-string helpers; only the raw `scrypt::scrypt` function is used.
 scrypt = { version = "0.12", default-features = false }
 zeroize = "1"
-rand = "0.8"
+rand = "0.10"
 # --- encrypted sync transport (see src/transport.rs) ---
 # P-256 ECDH + HKDF-SHA256, matching the server's `p256-hkdf-sha256-aes256gcm`
 # envelope (the same suite the browser extension speaks through WebCrypto).
