@@ -97,6 +97,8 @@ pub struct Credential {
     pub create_attempt: Option<CreateAttempt>,
     #[serde(default, skip_serializing_if = "RejectedEdits::is_empty")]
     pub rejected: RejectedEdits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1380,6 +1382,7 @@ mod tests {
             pending: PendingEdits::default(),
             create_attempt: None,
             rejected: Default::default(),
+            position: None,
         }
     }
 
@@ -1727,6 +1730,28 @@ mod tests {
         assert!(!c.is_shared);
         assert!(c.shared_by.is_none());
         assert!(c.collection_ids.is_empty());
+    }
+
+    #[test]
+    fn a_number_survives_a_save_and_a_code_without_one_is_stored_as_before() {
+        let password = Uuid::new_v4().to_string();
+        let (_dir, path) = tmp_vault_path();
+        let mut v = Vault::create(&path, &password).unwrap();
+        v.add_credential(Credential {
+            position: Some(4),
+            ..sample_credential("Numbered", &random_secret())
+        });
+        v.add_credential(sample_credential("Local", &random_secret()));
+        v.save().unwrap();
+
+        let reopened = Vault::unlock(&path, &password).unwrap();
+
+        let [numbered, local] = reopened.list_credentials()[..] else {
+            panic!("two codes were saved");
+        };
+        assert_eq!((numbered.position, local.position), (Some(4), None));
+        let stored = serde_json::to_value(local).unwrap();
+        assert!(stored.get("position").is_none());
     }
 
     #[test]
@@ -2783,6 +2808,7 @@ mod tests {
         assert_eq!(c.secret_base32, secret);
         assert_eq!(c.folder_ids, vec![folder_id]);
         assert!(c.pending.folders);
+        assert_eq!(c.position, None);
         assert_eq!(c.create_state(), CreateState::Confirmed);
         assert_eq!(
             v.get_credential(unsent_id).unwrap().create_state(),
