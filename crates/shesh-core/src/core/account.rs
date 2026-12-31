@@ -2826,8 +2826,8 @@ mod tests {
         rows
     }
 
-    #[derive(Clone, Default)]
-    struct StoredCodes(Arc<Mutex<Vec<Value>>>);
+    #[derive(Default)]
+    struct StoredCodes(Mutex<Vec<Value>>);
 
     impl StoredCodes {
         fn store(&self, id: &str, created: Value) {
