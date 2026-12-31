@@ -7108,6 +7108,10 @@ mod tests {
         http.sent().iter().map(line).collect()
     }
 
+    fn methods_sent(http: &FakeHttp) -> Vec<String> {
+        http.sent().iter().map(|req| req.method.clone()).collect()
+    }
+
     fn shown(core: &Core) -> Vec<(String, Option<u32>)> {
         core.list_data()
             .unwrap()
@@ -7208,9 +7212,59 @@ mod tests {
             shown(&account.core),
             numbers(&[("Second", Some(1)), ("Third", Some(2)), ("New", Some(3))])
         );
-        let methods: Vec<String> = http.sent().iter().map(|req| req.method.clone()).collect();
-        assert_eq!(methods, ["GET", "DELETE", "POST", "GET", "GET"]);
+        assert_eq!(methods_sent(&http), ["GET", "DELETE", "POST", "GET", "GET"]);
         assert_eq!(sent_lines(&http)[4], sync_line());
+    }
+
+    #[test]
+    fn a_sync_that_only_deletes_ends_with_the_numbers_of_the_server() {
+        for status in [204, 404] {
+            let (account, server) = holding(&["First", "Second"]);
+            delete_shown(&account.core, "First");
+            let inner = server.clone();
+            let http = FakeHttp::answering(move |req| {
+                let answer = inner.answer(req);
+                if req.method == "DELETE" {
+                    return Ok(inner.wire.sealed(req, status, &json!({})));
+                }
+                answer
+            });
+
+            let report = account.core.sync_now(&http, true).unwrap();
+
+            assert_eq!(report.errors, Vec::<String>::new());
+            assert_eq!(methods_sent(&http), ["GET", "DELETE", "GET", "GET"]);
+            assert_eq!(
+                shown(&reopened(&account)),
+                numbers(&[("Second", Some(1))]),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_the_server_already_stored_ends_with_the_numbers_of_the_server() {
+        let (account, server) = holding(&["First"]);
+        add_local(&account.core, "New");
+        let inner = server.clone();
+        let http = FakeHttp::answering(move |req| {
+            if path_of(req) == CREDENTIALS_ROUTE {
+                assert_eq!(inner.answer(req).unwrap().status, 201);
+                let replayed = inner.answer(req).unwrap();
+                assert_eq!(replayed.status, 200);
+                return Ok(replayed);
+            }
+            inner.answer(req)
+        });
+
+        let report = account.core.sync_now(&http, true).unwrap();
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(methods_sent(&http), ["GET", "POST", "GET", "GET"]);
+        assert_eq!(
+            shown(&reopened(&account)),
+            numbers(&[("First", Some(1)), ("New", Some(2))])
+        );
     }
 
     #[test]
