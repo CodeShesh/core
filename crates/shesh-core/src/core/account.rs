@@ -563,15 +563,19 @@ struct PulledCredentialIds {
 #[derive(Deserialize)]
 struct PulledCredentialId {
     id: String,
+    #[serde(default)]
+    position: Option<u32>,
 }
 
 fn account_credential_ids(pull: &serde_json::Value) -> Result<Vec<String>, CoreError> {
     let pulled = PulledCredentialIds::deserialize(pull).map_err(|_| "request_failed")?;
-    Ok(pulled
+    let readable = pulled
         .credentials
+        .iter()
+        .map(|c| (c.id.as_str(), c.position));
+    Ok(sync::account_order(readable, &pulled.withheld_ids)
         .into_iter()
-        .map(|c| c.id)
-        .chain(pulled.withheld_ids)
+        .map(|(id, _)| id.to_string())
         .collect())
 }
 
@@ -1492,13 +1496,196 @@ impl Core {
         }
     }
 
+    fn fetch_pull(
+        &self,
+        op: &Operation,
+        client: &ApiClient,
+        server: &str,
+        token: &mut String,
+        tp: &mut TransportCtx,
+        report: &mut SyncReport,
+    ) -> Result<Option<SyncPullResponse>, CoreError> {
+        let sync_route = self.host.client.sync_route();
+        let stopped = || op.ensure_current().map(|()| None);
+
+        match api_get_json(client, server, sync_route, token, tp) {
+            Ok(pull) => Ok(Some(pull)),
+            Err(HttpErr::Unlinked) => self.sync_unlinked(op).map(|_| None),
+            Err(HttpErr::Unauthorized) => match refresh_token(client, server, token, tp) {
+                RefreshOutcome::Token {
+                    token: new_tok,
+                    server_public_key,
+                } => {
+                    *token = new_tok.clone();
+                    if let Some(key) = &server_public_key {
+                        tp.server_public_key = key.clone();
+                    }
+                    self.persist_refresh(op, new_tok, server_public_key)?;
+                    match api_get_json(client, server, sync_route, token, tp) {
+                        Ok(pull) => Ok(Some(pull)),
+                        Err(HttpErr::Unlinked) => self.sync_unlinked(op).map(|_| None),
+                        Err(HttpErr::UpdateRequired) => {
+                            op.current_state()?.server_update_required = true;
+                            report.errors.push(UPDATE_REQUIRED_ERR.to_string());
+                            Ok(None)
+                        }
+                        Err(HttpErr::Suspended(code)) => Err(self.suspended_code(op, code)),
+                        Err(HttpErr::TransportDowngraded) => {
+                            report.errors.push(TRANSPORT_ERR.to_string());
+                            stopped()
+                        }
+                        Err(HttpErr::TransportKeyRequired) => {
+                            report
+                                .errors
+                                .push(require_relink(&mut *op.current_state()?));
+                            Ok(None)
+                        }
+                        Err(HttpErr::Cancelled) => Err(op.cancelled()),
+                        Err(_) => {
+                            report.errors.push("sync_pull_failed".to_string());
+                            stopped()
+                        }
+                    }
+                }
+                RefreshOutcome::Unlinked => self.sync_unlinked(op).map(|_| None),
+                RefreshOutcome::Suspended(code) => Err(self.suspended_code(op, code)),
+                RefreshOutcome::Refused => {
+                    op.current_state()?.needs_reauth = true;
+                    report.errors.push("reauth_required".to_string());
+                    Ok(None)
+                }
+                RefreshOutcome::Unreachable => {
+                    report.errors.push("sync_pull_failed".to_string());
+                    report.offline = true;
+                    stopped()
+                }
+                RefreshOutcome::Downgraded => {
+                    report.errors.push(TRANSPORT_ERR.to_string());
+                    stopped()
+                }
+                RefreshOutcome::Cancelled => Err(op.cancelled()),
+            },
+            Err(HttpErr::Transport) => {
+                report.errors.push("sync_pull_failed".to_string());
+                report.offline = true;
+                stopped()
+            }
+            Err(HttpErr::UpdateRequired) => {
+                op.current_state()?.server_update_required = true;
+                report.errors.push(UPDATE_REQUIRED_ERR.to_string());
+                Ok(None)
+            }
+            Err(HttpErr::Suspended(code)) => Err(self.suspended_code(op, code)),
+            Err(HttpErr::TransportKeyRequired) => {
+                report
+                    .errors
+                    .push(require_relink(&mut *op.current_state()?));
+                Ok(None)
+            }
+            Err(HttpErr::TransportDowngraded) => {
+                report.errors.push(TRANSPORT_ERR.to_string());
+                stopped()
+            }
+            Err(HttpErr::Cancelled) => Err(op.cancelled()),
+            Err(_) => {
+                report.errors.push("sync_pull_failed".to_string());
+                stopped()
+            }
+        }
+    }
+
+    fn answered_policy(
+        &self,
+        pull: &SyncPullResponse,
+        stored: Option<StoredClientPolicy>,
+        user_id: Option<&str>,
+        now: i64,
+    ) -> (Option<StoredClientPolicy>, bool) {
+        let policy_blob = pull
+            .policy
+            .as_ref()
+            .filter(|value| !value.is_null())
+            .and_then(|value| serde_json::to_string(value).ok());
+        let (policy, outcome) = crate::policy::apply_response(
+            self.host.client,
+            stored,
+            policy_blob.as_deref(),
+            pull.org_access.as_deref(),
+            user_id,
+            now,
+        );
+        (policy, outcome == crate::policy::ApplyOutcome::Accepted)
+    }
+
+    fn merge_answer(
+        &self,
+        op: &Operation,
+        state: &mut State,
+        pull: &SyncPullResponse,
+        now: i64,
+        report: &mut SyncReport,
+    ) -> Result<Option<Vault>, CoreError> {
+        state.server_update_required = false;
+        let mut v = state.vault.as_ref().ok_or("locked")?.clone();
+        let last_sync_at = v.last_sync_at().unwrap_or(0);
+
+        if !crate::legacy_ids::convert(v.data_mut(), pull.legacy_id_map.as_ref()) {
+            report.errors.push("sync_pull_failed".to_string());
+            return Ok(None);
+        }
+
+        let (next_policy, policy_in_answer) = self.answered_policy(
+            pull,
+            v.client_policy().cloned(),
+            known_user_id(v.linked_user_id()),
+            now,
+        );
+        let turned_off = v.org_access_granted()
+            && !crate::vault::grants_org_access(
+                next_policy.as_ref(),
+                pull.org_access.as_deref(),
+                pull.organization_id.as_deref(),
+                policy_in_answer,
+            );
+        let restriction = match sync::revoked_org_grant(pull) {
+            Some(kept) => Some(Restriction::OrgRevoked(kept)),
+            None => turned_off.then_some(Restriction::OrgUnverified),
+        };
+        if let Some(restriction) = restriction {
+            let removed = restriction.apply(&mut v, now);
+            report.deleted += removed.credentials_removed as u32;
+            if turned_off || removed.credentials_removed + removed.collections_removed > 0 {
+                commit_restricted(state, restriction, v.clone())?;
+                op.rebase(state);
+            }
+        }
+
+        let before_merge = v.clone();
+        let pull_stats = sync::merge_pull(v.data_mut(), pull, now, last_sync_at);
+        report.pulled += pull_stats.pulled as u32;
+        report.deleted += pull_stats.deleted as u32;
+        if let Some(withdrawal) = sync::OrgWithdrawal::between(before_merge.data(), v.data()) {
+            let restriction = Restriction::OrgWithdrawn(withdrawal);
+            let mut trimmed = before_merge;
+            restriction.apply(&mut trimmed, now);
+            commit_restricted(state, restriction, trimmed)?;
+            op.rebase(state);
+        }
+        v.set_client_policy(next_policy);
+        v.set_org_access(
+            pull.org_access.clone(),
+            pull.organization_id.clone(),
+            policy_in_answer,
+        );
+        Ok(Some(v))
+    }
+
     fn sync_now_inner(&self, http: &dyn Http) -> Result<SyncReport, CoreError> {
         let mut report = SyncReport::default();
-        let (op, server, mut token, last_sync_at, wants_id_map, mut tp) = {
+        let (op, server, mut token, wants_id_map, mut tp) = {
             let mut state = self.lock_state()?;
             let (server, token) = link_snapshot(&state)?;
             let v = state.vault.as_ref().ok_or("locked")?;
-            let last_sync_at = v.last_sync_at().unwrap_or(0);
             let wants_id_map = crate::legacy_ids::holds_integer_ids(v.data());
             mark_server_contact(&mut state);
             let tp = match self.sealed_transport(&mut state) {
@@ -1512,182 +1699,24 @@ impl Core {
                 Operation::new(self, http, &state),
                 server,
                 token,
-                last_sync_at,
                 wants_id_map,
                 tp,
             )
         };
 
         let client = self.api_client(&op, wants_id_map);
-        let sync_route = self.host.client.sync_route();
-        let stopped = |report: SyncReport| op.ensure_current().map(|()| report);
-
-        let pull: SyncPullResponse = match api_get_json(&client, &server, sync_route, &token, &tp) {
-            Ok(v) => v,
-            Err(HttpErr::Unlinked) => {
-                return self.sync_unlinked(&op);
-            }
-            Err(HttpErr::Unauthorized) => match refresh_token(&client, &server, &token, &tp) {
-                RefreshOutcome::Token {
-                    token: new_tok,
-                    server_public_key,
-                } => {
-                    token = new_tok.clone();
-                    if let Some(key) = &server_public_key {
-                        tp.server_public_key = key.clone();
-                    }
-                    self.persist_refresh(&op, new_tok, server_public_key)?;
-                    match api_get_json(&client, &server, sync_route, &token, &tp) {
-                        Ok(v) => v,
-                        Err(HttpErr::Unlinked) => {
-                            return self.sync_unlinked(&op);
-                        }
-                        Err(HttpErr::UpdateRequired) => {
-                            op.current_state()?.server_update_required = true;
-                            report.errors.push(UPDATE_REQUIRED_ERR.to_string());
-                            return Ok(report);
-                        }
-                        Err(HttpErr::Suspended(code)) => {
-                            return Err(self.suspended_code(&op, code));
-                        }
-                        Err(HttpErr::TransportDowngraded) => {
-                            report.errors.push(TRANSPORT_ERR.to_string());
-                            return stopped(report);
-                        }
-                        Err(HttpErr::TransportKeyRequired) => {
-                            report
-                                .errors
-                                .push(require_relink(&mut *op.current_state()?));
-                            return Ok(report);
-                        }
-                        Err(HttpErr::Cancelled) => return Err(op.cancelled()),
-                        Err(_) => {
-                            report.errors.push("sync_pull_failed".to_string());
-                            return stopped(report);
-                        }
-                    }
-                }
-                RefreshOutcome::Unlinked => {
-                    return self.sync_unlinked(&op);
-                }
-                RefreshOutcome::Suspended(code) => {
-                    return Err(self.suspended_code(&op, code));
-                }
-                RefreshOutcome::Refused => {
-                    op.current_state()?.needs_reauth = true;
-                    report.errors.push("reauth_required".to_string());
-                    return Ok(report);
-                }
-                RefreshOutcome::Unreachable => {
-                    report.errors.push("sync_pull_failed".to_string());
-                    report.offline = true;
-                    return stopped(report);
-                }
-                RefreshOutcome::Downgraded => {
-                    report.errors.push(TRANSPORT_ERR.to_string());
-                    return stopped(report);
-                }
-                RefreshOutcome::Cancelled => return Err(op.cancelled()),
-            },
-            Err(HttpErr::Transport) => {
-                report.errors.push("sync_pull_failed".to_string());
-                report.offline = true;
-                return stopped(report);
-            }
-            Err(HttpErr::UpdateRequired) => {
-                op.current_state()?.server_update_required = true;
-                report.errors.push(UPDATE_REQUIRED_ERR.to_string());
-                return Ok(report);
-            }
-            Err(HttpErr::Suspended(code)) => {
-                return Err(self.suspended_code(&op, code));
-            }
-            Err(HttpErr::TransportKeyRequired) => {
-                report
-                    .errors
-                    .push(require_relink(&mut *op.current_state()?));
-                return Ok(report);
-            }
-            Err(HttpErr::TransportDowngraded) => {
-                report.errors.push(TRANSPORT_ERR.to_string());
-                return stopped(report);
-            }
-            Err(HttpErr::Cancelled) => return Err(op.cancelled()),
-            Err(_) => {
-                report.errors.push("sync_pull_failed".to_string());
-                return stopped(report);
-            }
+        let Some(pull) =
+            self.fetch_pull(&op, &client, &server, &mut token, &mut tp, &mut report)?
+        else {
+            return Ok(report);
         };
 
         let now = now_unix() as i64;
-        let policy_blob = pull
-            .policy
-            .as_ref()
-            .filter(|value| !value.is_null())
-            .and_then(|value| serde_json::to_string(value).ok());
-        let answered_policy = |stored: Option<StoredClientPolicy>, user_id: Option<&str>| {
-            let (policy, outcome) = crate::policy::apply_response(
-                self.host.client,
-                stored,
-                policy_blob.as_deref(),
-                pull.org_access.as_deref(),
-                user_id,
-                now,
-            );
-            (policy, outcome == crate::policy::ApplyOutcome::Accepted)
-        };
-
         let folder_jobs: Vec<FolderJob> = {
             let mut state = op.current_state()?;
-            state.server_update_required = false;
-            let mut v = state.vault.as_ref().ok_or("locked")?.clone();
-
-            if !crate::legacy_ids::convert(v.data_mut(), pull.legacy_id_map.as_ref()) {
-                report.errors.push("sync_pull_failed".to_string());
+            let Some(mut v) = self.merge_answer(&op, &mut state, &pull, now, &mut report)? else {
                 return Ok(report);
-            }
-
-            let (next_policy, policy_in_answer) = answered_policy(
-                v.client_policy().cloned(),
-                known_user_id(v.linked_user_id()),
-            );
-            let turned_off = v.org_access_granted()
-                && !crate::vault::grants_org_access(
-                    next_policy.as_ref(),
-                    pull.org_access.as_deref(),
-                    pull.organization_id.as_deref(),
-                    policy_in_answer,
-                );
-            let restriction = match sync::revoked_org_grant(&pull) {
-                Some(kept) => Some(Restriction::OrgRevoked(kept)),
-                None => turned_off.then_some(Restriction::OrgUnverified),
             };
-            if let Some(restriction) = restriction {
-                let removed = restriction.apply(&mut v, now);
-                report.deleted = removed.credentials_removed as u32;
-                if turned_off || removed.credentials_removed + removed.collections_removed > 0 {
-                    commit_restricted(&mut state, restriction, v.clone())?;
-                    op.rebase(&state);
-                }
-            }
-
-            let before_merge = v.clone();
-            let pull_stats = sync::merge_pull(v.data_mut(), &pull, now, last_sync_at);
-            report.pulled = pull_stats.pulled as u32;
-            report.deleted += pull_stats.deleted as u32;
-            if let Some(withdrawal) = sync::OrgWithdrawal::between(before_merge.data(), v.data()) {
-                let restriction = Restriction::OrgWithdrawn(withdrawal);
-                let mut trimmed = before_merge;
-                restriction.apply(&mut trimmed, now);
-                commit_restricted(&mut state, restriction, trimmed)?;
-                op.rebase(&state);
-            }
-            v.set_client_policy(next_policy);
-            v.set_org_access(
-                pull.org_access.clone(),
-                pull.organization_id.clone(),
-                policy_in_answer,
-            );
 
             let mut jobs = Vec::new();
             let folder_plan = sync::plan_folder_push(v.data());
@@ -2078,6 +2107,11 @@ impl Core {
             }
         };
 
+        let account_list_changed = !cred_tombstones_done.is_empty()
+            || creates_answered
+                .iter()
+                .any(|answer| matches!(answer.outcome, CreateOutcome::Created { .. }));
+
         {
             let mut state = op.current_state()?;
             let mut v = state.vault.as_ref().ok_or("locked")?.clone();
@@ -2118,8 +2152,12 @@ impl Core {
                 remember_user_id(&mut v, &me);
                 let learned_id = known_user_id(v.linked_user_id()).map(String::from);
                 if let (false, Some(user_id)) = (id_was_known, learned_id) {
-                    let (checked, policy_in_answer) =
-                        answered_policy(v.client_policy().cloned(), Some(&user_id));
+                    let (checked, policy_in_answer) = self.answered_policy(
+                        &pull,
+                        v.client_policy().cloned(),
+                        Some(&user_id),
+                        now,
+                    );
                     v.set_client_policy(checked);
                     v.set_org_access(
                         pull.org_access.clone(),
@@ -2140,6 +2178,17 @@ impl Core {
 
         if stop == Some(RunStop::Cancelled) {
             return Err(CANCELLED_ERR.into());
+        }
+        if stop.is_none() && account_list_changed {
+            if let Some(pull) =
+                self.fetch_pull(&op, &client, &server, &mut token, &mut tp, &mut report)?
+            {
+                let mut state = op.current_state()?;
+                let now = now_unix() as i64;
+                if let Some(v) = self.merge_answer(&op, &mut state, &pull, now, &mut report)? {
+                    commit(&mut state, v)?;
+                }
+            }
         }
         Ok(report)
     }
@@ -2745,6 +2794,7 @@ mod tests {
             pending: PendingEdits::default(),
             create_attempt: None,
             rejected: Default::default(),
+            position: None,
         }
     }
 
@@ -2767,6 +2817,30 @@ mod tests {
             "collections": [],
             "withheld_ids": [],
         })
+    }
+
+    fn numbered(mut rows: Vec<Value>) -> Vec<Value> {
+        for (index, row) in rows.iter_mut().enumerate() {
+            row["position"] = json!(index + 1);
+        }
+        rows
+    }
+
+    #[derive(Clone, Default)]
+    struct StoredCodes(Arc<Mutex<Vec<Value>>>);
+
+    impl StoredCodes {
+        fn store(&self, id: &str, created: Value) {
+            let mut row = created;
+            row["id"] = json!(id);
+            row["updated_at"] = json!(now_unix());
+            row["revision"] = json!(1);
+            self.0.lock().unwrap().push(row);
+        }
+
+        fn pull(&self) -> Value {
+            pull_body(numbered(self.0.lock().unwrap().clone()))
+        }
     }
 
     #[test]
@@ -3287,20 +3361,18 @@ mod tests {
             let core = Arc::clone(&account.core);
             let pushed: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
             let pushed_seen = Arc::clone(&pushed);
-            let (remote, created, user, folder) = (
-                remote_id.clone(),
-                created_id.clone(),
-                user_id.clone(),
-                folder_id.clone(),
-            );
+            let stored = StoredCodes::default();
+            stored.store(&remote_id, server_credential(&remote_id, "Remote"));
+            let (created, user, folder) = (created_id.clone(), user_id.clone(), folder_id.clone());
             let http = FakeHttp::answering(move |req| {
                 lock_is_free(&core);
                 let path = path_of(req);
                 if path == kind.sync_route() {
-                    let mut body = pull_body(vec![server_credential(&remote, "Remote")]);
+                    let mut body = stored.pull();
                     body["folders"] = json!([{ "id": folder, "name": "Work" }]);
                     Ok(wire.sealed(req, 200, &body))
                 } else if path == CREDENTIALS_ROUTE {
+                    stored.store(&created, wire.opened(req));
                     *pushed_seen.lock().unwrap() = Some(wire.opened(req));
                     Ok(wire.sealed(req, 201, &json!({ "id": created })))
                 } else if path == ME_ROUTE {
@@ -3317,7 +3389,7 @@ mod tests {
             let report = account.core.sync_now(&http, false).unwrap();
 
             assert_eq!(report.errors, Vec::<String>::new());
-            assert_eq!((report.pulled, report.pushed), (1, 1));
+            assert_eq!((report.pulled, report.pushed), (2, 1));
             assert!(!report.skipped && !report.offline);
             assert_eq!(
                 http.sent().iter().map(line).collect::<Vec<_>>(),
@@ -3325,6 +3397,7 @@ mod tests {
                     format!("GET {}", kind.sync_route()),
                     format!("POST {CREDENTIALS_ROUTE}"),
                     format!("GET {ME_ROUTE}"),
+                    format!("GET {}", kind.sync_route()),
                 ]
             );
             for req in http.sent() {
@@ -3756,14 +3829,16 @@ mod tests {
         let created = random_id();
         let wire = account.wire.clone();
         let answer_created = created.clone();
+        let stored = StoredCodes::default();
         let http = FakeHttp::answering(move |req| {
             let path = path_of(req);
             if path == ClientKind::Desktop.sync_route() {
-                let mut body = pull_body(Vec::new());
+                let mut body = stored.pull();
                 body["org_access"] = json!("revoked");
                 return Ok(wire.sealed(req, 200, &body));
             }
             if path == CREDENTIALS_ROUTE {
+                stored.store(&answer_created, wire.opened(req));
                 return Ok(wire.sealed(req, 201, &json!({ "id": answer_created })));
             }
             Ok(wire.sealed(req, 200, &json!({})))
@@ -4156,11 +4231,12 @@ mod tests {
         let created = random_id();
         let wire = account.wire.clone();
         let answer_created = created.clone();
+        let stored = StoredCodes::default();
         let creates = Arc::new(Mutex::new(0u32));
         let http = FakeHttp::answering(move |req| {
             let path = path_of(req);
             if path == ClientKind::Desktop.sync_route() {
-                return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
+                return Ok(wire.sealed(req, 200, &stored.pull()));
             }
             if path == ME_ROUTE {
                 return Ok(wire.sealed(req, 200, &json!({})));
@@ -4168,9 +4244,16 @@ mod tests {
             let mut count = creates.lock().unwrap();
             *count += 1;
             match *count {
-                1 => Ok(wire.sealed(req, 201, &json!({ "id": answer_created }))),
                 2 => Err(HttpError::Cancelled),
-                _ => Ok(wire.sealed(req, 201, &json!({ "id": random_id() }))),
+                count => {
+                    let id = if count == 1 {
+                        answer_created.clone()
+                    } else {
+                        random_id()
+                    };
+                    stored.store(&id, wire.opened(req));
+                    Ok(wire.sealed(req, 201, &json!({ "id": id })))
+                }
             }
         });
 
@@ -4204,7 +4287,7 @@ mod tests {
         assert_eq!(report.errors, Vec::<String>::new());
         assert_eq!(report.pushed, 1);
         assert!(server_id(&second).is_some());
-        assert_eq!(http.sent().len(), 6);
+        assert_eq!(http.sent().len(), 7);
     }
 
     #[test]
@@ -6937,7 +7020,7 @@ mod tests {
                         row
                     })
                     .collect();
-                return Ok(self.wire.sealed(req, 200, &pull_body(rows)));
+                return Ok(self.wire.sealed(req, 200, &pull_body(numbered(rows))));
             }
             if path == ME_ROUTE {
                 return Ok(self.wire.sealed(req, 200, &json!({})));
@@ -7023,6 +7106,366 @@ mod tests {
 
     fn sent_lines(http: &FakeHttp) -> Vec<String> {
         http.sent().iter().map(line).collect()
+    }
+
+    fn shown(core: &Core) -> Vec<(String, Option<u32>)> {
+        core.list_data()
+            .unwrap()
+            .credentials
+            .into_iter()
+            .map(|c| (c.label, c.position))
+            .collect()
+    }
+
+    fn numbers(rows: &[(&str, Option<u32>)]) -> Vec<(String, Option<u32>)> {
+        rows.iter()
+            .map(|(label, number)| (label.to_string(), *number))
+            .collect()
+    }
+
+    fn holding(labels: &[&str]) -> (Linked, CodeServer) {
+        let account = linked(ClientKind::Desktop);
+        let server = CodeServer::new(&account, true);
+        for label in labels {
+            server
+                .rows
+                .lock()
+                .unwrap()
+                .push(server_credential(&random_id(), label));
+        }
+        let report = account.core.sync_now(&server.http(), true).unwrap();
+        assert_eq!(report.errors, Vec::<String>::new());
+        (account, server)
+    }
+
+    fn delete_shown(core: &Core, label: &str) {
+        let data = core.list_data().unwrap();
+        let id = &data
+            .credentials
+            .iter()
+            .find(|c| c.label == label)
+            .unwrap()
+            .id;
+        core.credential_delete(id.clone()).unwrap();
+    }
+
+    fn interrupting_the_last_read(
+        server: &CodeServer,
+        interrupt: impl Fn(&HttpRequest) -> Option<Result<HttpResponse, HttpError>>
+            + Send
+            + Sync
+            + 'static,
+    ) -> FakeHttp {
+        let server = server.clone();
+        let reads = Mutex::new(0u32);
+        FakeHttp::answering(move |req| {
+            if path_of(req) == server.wire.kind.sync_route() {
+                *reads.lock().unwrap() += 1;
+            }
+            let last_read_began = *reads.lock().unwrap() > 1;
+            last_read_began
+                .then(|| interrupt(req))
+                .flatten()
+                .unwrap_or_else(|| server.answer(req))
+        })
+    }
+
+    #[test]
+    fn an_order_changed_on_the_server_is_shown_and_saved() {
+        let (account, server) = holding(&["First", "Second", "Third"]);
+        add_local(&account.core, "Local");
+        server.rows.lock().unwrap().rotate_right(1);
+        server.then(CreateFate::Refused);
+
+        let report = account.core.sync_now(&server.http(), true).unwrap();
+
+        assert_eq!((report.pulled, report.deleted), (0, 0));
+        let expected = numbers(&[
+            ("Third", Some(1)),
+            ("First", Some(2)),
+            ("Second", Some(3)),
+            ("Local", None),
+        ]);
+        assert_eq!(shown(&account.core), expected);
+        assert_eq!(shown(&reopened(&account)), expected);
+        let listed = serde_json::to_value(account.core.list_data().unwrap()).unwrap();
+        assert_eq!(listed["credentials"][0]["position"], json!(1));
+        assert_eq!(listed["credentials"][3]["position"], Value::Null);
+    }
+
+    #[test]
+    fn a_sync_that_deletes_and_creates_ends_with_the_numbers_of_the_server() {
+        let (account, server) = holding(&["First", "Second", "Third"]);
+        delete_shown(&account.core, "First");
+        add_local(&account.core, "New");
+        let http = server.http();
+
+        let report = account.core.sync_now(&http, true).unwrap();
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(report.pushed, 2);
+        assert_eq!(
+            shown(&account.core),
+            numbers(&[("Second", Some(1)), ("Third", Some(2)), ("New", Some(3))])
+        );
+        let methods: Vec<String> = http.sent().iter().map(|req| req.method.clone()).collect();
+        assert_eq!(methods, ["GET", "DELETE", "POST", "GET", "GET"]);
+        assert_eq!(sent_lines(&http)[4], sync_line());
+    }
+
+    #[test]
+    fn a_create_that_failed_does_not_hold_back_the_number_of_the_next_one() {
+        for (fate, expected) in [
+            (
+                CreateFate::Refused,
+                numbers(&[("Two", Some(1)), ("One", None)]),
+            ),
+            (
+                CreateFate::AnswerLost,
+                numbers(&[("One", Some(1)), ("Two", Some(2))]),
+            ),
+        ] {
+            let (account, server) = holding(&[]);
+            let locals = [
+                add_local(&account.core, "One"),
+                add_local(&account.core, "Two"),
+            ];
+            server.then(fate);
+            let http = server.http();
+
+            let report = account.core.sync_now(&http, true).unwrap();
+
+            assert_eq!(report.errors, ["cred_push_failed"]);
+            assert_eq!(server.references_sent(&http).len(), 2);
+            assert_eq!(shown(&account.core), expected);
+            for id in &locals {
+                assert!(stored(&account.core, id).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_delete_whose_answer_was_lost_leaves_no_number_twice() {
+        let (account, server) = holding(&["First", "Second"]);
+        delete_shown(&account.core, "First");
+        add_local(&account.core, "New");
+        let inner = server.clone();
+        let http = FakeHttp::answering(move |req| {
+            let answer = inner.answer(req);
+            if req.method == "DELETE" {
+                return Err(HttpError::Unreachable);
+            }
+            answer
+        });
+
+        let report = account.core.sync_now(&http, true).unwrap();
+
+        assert_eq!(report.errors, ["cred_delete_failed"]);
+        assert_eq!(
+            shown(&account.core),
+            numbers(&[("Second", Some(1)), ("New", Some(2))])
+        );
+    }
+
+    #[test]
+    fn a_failed_last_read_keeps_the_limit_error_and_what_was_settled() {
+        let (account, server) = holding(&["First"]);
+        let uploaded = add_local(&account.core, "Fits");
+        let refused = add_local(&account.core, "Over the limit");
+        let wire = account.wire.clone();
+        let inner = server.clone();
+        let http = interrupting_the_last_read(&server, |_| Some(Err(HttpError::Unreachable)));
+        let http = FakeHttp::answering(move |req| {
+            if path_of(req) == CREDENTIALS_ROUTE && inner.rows().len() == 2 {
+                return Ok(wire.sealed(req, 403, &json!({ "detail": LIMIT_ERR })));
+            }
+            http.send(req.clone())
+        });
+
+        let report = account.core.sync_now(&http, true).unwrap();
+
+        assert_eq!(report.errors, [LIMIT_ERR, "sync_pull_failed"]);
+        assert!(report.offline);
+        assert!(stored(&account.core, &uploaded)
+            .unwrap()
+            .server_id
+            .is_some());
+        assert!(stored(&account.core, &refused).unwrap().server_id.is_none());
+        assert_eq!(
+            shown(&account.core),
+            numbers(&[("First", Some(1)), ("Fits", None), ("Over the limit", None)])
+        );
+    }
+
+    #[test]
+    fn organization_access_that_ends_before_the_last_read_takes_the_shared_code() {
+        let (account, server) = org_linked(true);
+        synced(&account, server.granting(&account));
+        assert!(shared_visible(&account.core));
+        add_local(&account.core, "Local");
+        let granting = server.granting(&account);
+        let wire = account.wire.clone();
+        let stored = StoredCodes::default();
+        let http = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            CREDENTIALS_ROUTE => {
+                let id = random_id();
+                stored.store(&id, wire.opened(req));
+                Ok(wire.sealed(req, 201, &json!({ "id": id })))
+            }
+            ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ => {
+                let created = stored.0.lock().unwrap().clone();
+                if created.is_empty() {
+                    return Ok(wire.sealed(req, 200, &granting));
+                }
+                let mut revoked = stored.pull();
+                revoked["org_access"] = json!("revoked");
+                Ok(wire.sealed(req, 200, &revoked))
+            }
+        });
+
+        account.core.sync_now(&http, true).unwrap();
+
+        assert!(!holds_shared_codes(&account.core));
+        assert_eq!(shown(&account.core), numbers(&[("Local", Some(1))]));
+        assert!(!holds_shared_codes(&reopened(&account)));
+    }
+
+    #[test]
+    fn a_token_that_expires_before_the_last_read_is_refreshed() {
+        let (account, server) = holding(&["First"]);
+        add_local(&account.core, "New");
+        let fresh = random_id();
+        let (wire, answered, old) = (account.wire.clone(), fresh.clone(), account.token.clone());
+        let http = interrupting_the_last_read(&server, move |req| {
+            if path_of(req) == wire.kind.link_refresh_route() {
+                return Some(Ok(wire.sealed(
+                    req,
+                    200,
+                    &json!({ "access_token": answered }),
+                )));
+            }
+            (req.header("Authorization") == Some(format!("Bearer {old}").as_str()))
+                .then(|| Ok(plain(401, r#"{"detail":"invalid_token"}"#)))
+        });
+
+        let report = account.core.sync_now(&http, true).unwrap();
+
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(access_token(&account.core), fresh);
+        assert_eq!(
+            shown(&account.core),
+            numbers(&[("First", Some(1)), ("New", Some(2))])
+        );
+    }
+
+    #[test]
+    fn an_unlink_in_the_last_read_takes_the_uploaded_code_and_leaves_no_number() {
+        let (account, server) = holding(&["First"]);
+        add_local(&account.core, "Not sent");
+        add_local(&account.core, "Uploaded");
+        server.then(CreateFate::Refused);
+        let http = interrupting_the_last_read(&server, |_| {
+            Some(Ok(plain(401, r#"{"detail":"desktop_unlinked"}"#)))
+        });
+
+        assert_eq!(code(account.core.sync_now(&http, true)), "desktop_unlinked");
+
+        assert_eq!(shown(&account.core), numbers(&[("Not sent", None)]));
+        assert_eq!(shown(&reopened(&account)), numbers(&[("Not sent", None)]));
+    }
+
+    #[test]
+    fn a_lock_during_the_last_read_ends_the_run_and_keeps_the_uploaded_code() {
+        let (account, server) = holding(&["First"]);
+        let id = add_local(&account.core, "New");
+        let (core, password) = (Arc::clone(&account.core), account.password.clone());
+        let http = interrupting_the_last_read(&server, move |_| {
+            relock(&core, &password);
+            None
+        });
+
+        assert!(account.core.sync_now(&http, true).unwrap().skipped);
+
+        assert!(stored(&account.core, &id).unwrap().server_id.is_some());
+        account.core.sync_now(&server.http(), true).unwrap();
+        assert_eq!(
+            shown(&account.core),
+            numbers(&[("First", Some(1)), ("New", Some(2))])
+        );
+    }
+
+    #[test]
+    fn an_edit_made_during_the_last_read_stays_pending() {
+        let (account, server) = holding(&["First"]);
+        let id = add_local(&account.core, "New");
+        let (core, edited) = (Arc::clone(&account.core), id.clone());
+        let http = interrupting_the_last_read(&server, move |_| {
+            core.credential_update(
+                edited.clone(),
+                crate::dto::CredentialPatch {
+                    label: Some("Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            None
+        });
+
+        account.core.sync_now(&http, true).unwrap();
+
+        assert!(stored(&account.core, &id).unwrap().pending.identity);
+        assert_eq!(
+            shown(&account.core),
+            numbers(&[("First", Some(1)), ("Renamed", Some(2))])
+        );
+    }
+
+    #[test]
+    fn a_server_that_does_not_number_its_sync_answer_gives_no_numbers() {
+        let account = linked(ClientKind::Desktop);
+        add_local(&account.core, "New");
+        let wire = account.wire.clone();
+        let created = StoredCodes::default();
+        let http = FakeHttp::answering(move |req| match path_of(req).as_str() {
+            CREDENTIALS_ROUTE => {
+                let id = random_id();
+                created.store(&id, wire.opened(req));
+                Ok(wire.sealed(req, 201, &json!({ "id": id, "position": 7 })))
+            }
+            ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ => {
+                let rows = created.0.lock().unwrap().clone();
+                Ok(wire.sealed(req, 200, &pull_body(rows)))
+            }
+        });
+
+        account.core.sync_now(&http, true).unwrap();
+
+        assert_eq!(shown(&account.core), numbers(&[("New", None)]));
+    }
+
+    #[test]
+    fn a_phone_that_leaves_all_codes_keeps_a_withheld_code_in_its_place() {
+        let codes = phone_codes(ClientKind::Desktop);
+        let [a, b, c] = [&codes.own[0], &codes.own[1], &codes.own[2]];
+        let withheld = random_id();
+        let row = |id: &str, position: u32| {
+            let mut row = server_credential(id, "Own");
+            row["position"] = json!(position);
+            row
+        };
+        let mut pull = pull_body(vec![row(a, 1), row(b, 3), row(c, 4)]);
+        pull["withheld_ids"] = json!([withheld]);
+        let all = phone(None);
+        let http = codes.server(&all, pull);
+
+        codes.assign(&http, &all, &[], &[b]).unwrap();
+
+        assert_eq!(
+            patched_csv(&codes.account, &http),
+            [json!(format!("{a},{withheld},{c}"))]
+        );
     }
 
     #[test]
@@ -7154,9 +7597,13 @@ mod tests {
                 id.clone(),
                 server_id.clone(),
             );
+            let pulled = Mutex::new(false);
             let http = FakeHttp::answering(move |req| {
                 let path = path_of(req);
                 if path == ClientKind::Desktop.sync_route() {
+                    if std::mem::replace(&mut *pulled.lock().unwrap(), true) {
+                        return Err(HttpError::Unreachable);
+                    }
                     return Ok(wire.sealed(req, 200, &pull_body(Vec::new())));
                 }
                 if path == ME_ROUTE {
@@ -7203,9 +7650,13 @@ mod tests {
         let id = add_local(&account.core, "Local");
         let server_id = random_id();
         let (wire, answered_id) = (account.wire.clone(), server_id.clone());
+        let pulled = Mutex::new(false);
         let replay = FakeHttp::answering(move |req| match path_of(req).as_str() {
             CREDENTIALS_ROUTE => Ok(wire.sealed(req, 200, &json!({ "id": answered_id }))),
             ME_ROUTE => Ok(wire.sealed(req, 200, &json!({}))),
+            _ if std::mem::replace(&mut *pulled.lock().unwrap(), true) => {
+                Err(HttpError::Unreachable)
+            }
             _ => Ok(wire.sealed(req, 200, &pull_body(Vec::new()))),
         });
         account.core.sync_now(&replay, false).unwrap();
@@ -7889,11 +8340,15 @@ mod tests {
         add_local(&account.core, "Local");
         let created = random_id();
         let answer_id = created.clone();
+        let stored = StoredCodes::default();
         let rotated =
             rotating_the_server_key_on_refresh(&account, move |req| match path_of(req).as_str() {
-                CREDENTIALS_ROUTE => json!({ "id": answer_id }),
+                CREDENTIALS_ROUTE => {
+                    stored.store(&answer_id, server_credential(&answer_id, "Local"));
+                    json!({ "id": answer_id })
+                }
                 ME_ROUTE => json!({}),
-                _ => pull_body(Vec::new()),
+                _ => stored.pull(),
             });
 
         let report = account.core.sync_now(&rotated.http, false).unwrap();
@@ -7908,6 +8363,7 @@ mod tests {
                 "GET /api/v1/desktop/sync".to_string(),
                 format!("POST {CREDENTIALS_ROUTE}"),
                 format!("GET {ME_ROUTE}"),
+                "GET /api/v1/desktop/sync".to_string(),
             ]
         );
         assert_eq!(rotated.bodies.lock().unwrap()[0]["label"], "Local");
@@ -8572,14 +9028,19 @@ mod tests {
             }),
         );
         let wire = account.wire.clone();
-        let pull = pull_body(vec![
-            server_credential(&random_id(), "Web one"),
-            server_credential(&random_id(), "Web two"),
-        ]);
+        let stored = StoredCodes::default();
+        for label in ["Web one", "Web two"] {
+            let id = random_id();
+            stored.store(&id, server_credential(&id, label));
+        }
         let http = FakeHttp::answering(move |req| match path_of(req).as_str() {
-            CREDENTIALS_ROUTE => Ok(wire.sealed(req, 201, &json!({ "id": random_id() }))),
+            CREDENTIALS_ROUTE => {
+                let id = random_id();
+                stored.store(&id, wire.opened(req));
+                Ok(wire.sealed(req, 201, &json!({ "id": id })))
+            }
             ME_ROUTE => Ok(plain(500, "")),
-            _ => Ok(wire.sealed(req, 200, &pull)),
+            _ => Ok(wire.sealed(req, 200, &stored.pull())),
         });
 
         account.core.sync_now(&http, true).unwrap();
@@ -8688,14 +9149,19 @@ mod tests {
         let account = linked(ClientKind::Desktop);
         add_local(&account.core, "Own");
         let wire = account.wire.clone();
+        let stored = StoredCodes::default();
         let http = FakeHttp::answering(move |req| match path_of(req).as_str() {
-            CREDENTIALS_ROUTE => Ok(wire.sealed(req, 201, &json!({ "id": random_id() }))),
+            CREDENTIALS_ROUTE => {
+                let id = random_id();
+                stored.store(&id, wire.opened(req));
+                Ok(wire.sealed(req, 201, &json!({ "id": id })))
+            }
             ME_ROUTE => Ok(wire.sealed(
                 req,
                 200,
                 &json!({ "organization_name": "Acme Ltd", "credential_room": 1 }),
             )),
-            _ => Ok(wire.sealed(req, 200, &pull_body(Vec::new()))),
+            _ => Ok(wire.sealed(req, 200, &stored.pull())),
         });
 
         account.core.sync_now(&http, true).unwrap();
@@ -8725,17 +9191,24 @@ mod tests {
     fn account_server(account: &Linked, pull: Value) -> FakeHttp {
         let wire = account.wire.clone();
         let row = random_id();
+        let stored = StoredCodes::default();
         FakeHttp::answering(move |req| {
             let path = path_of(req);
             if path == wire.kind.sync_route() {
-                return Ok(wire.sealed(req, 200, &pull));
+                let mut body = pull.clone();
+                let rows = body["credentials"].as_array_mut().unwrap();
+                rows.extend(stored.0.lock().unwrap().clone());
+                *rows = numbered(std::mem::take(rows));
+                return Ok(wire.sealed(req, 200, &body));
             }
             if path == wire.kind.devices_route() {
                 let rows = json!([{ "id": row, "install_id": wire.install_id }]);
                 return Ok(wire.sealed(req, 200, &rows));
             }
             if path == CREDENTIALS_ROUTE {
-                return Ok(wire.sealed(req, 201, &json!({ "id": random_id() })));
+                let id = random_id();
+                stored.store(&id, wire.opened(req));
+                return Ok(wire.sealed(req, 201, &json!({ "id": id })));
             }
             Ok(wire.sealed(req, 200, &json!({})))
         })
@@ -9065,7 +9538,7 @@ mod tests {
             panic!("the upload was not caught: {outcome:?}");
         };
         assert_eq!(listed(&fresh.deleted), ["Local"]);
-        assert_eq!(labels(&account.core), ["Local"]);
+        assert_eq!(shown(&account.core), [("Local".to_string(), Some(1))]);
         assert!(!revoked(&http));
     }
 

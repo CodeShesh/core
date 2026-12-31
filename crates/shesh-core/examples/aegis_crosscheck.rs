@@ -45,6 +45,7 @@ fn credential(row: Row) -> Credential {
         pending: PendingEdits::default(),
         create_attempt: None,
         rejected: Default::default(),
+        position: None,
     }
 }
 

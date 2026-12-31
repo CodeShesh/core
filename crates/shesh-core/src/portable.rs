@@ -1458,6 +1458,7 @@ mod tests {
             pending: PendingEdits::default(),
             create_attempt: None,
             rejected: Default::default(),
+            position: None,
         }
     }
 

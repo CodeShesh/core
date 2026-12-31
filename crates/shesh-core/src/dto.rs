@@ -26,6 +26,7 @@ pub struct CredentialDto {
     pub shared_by: Option<String>,
     pub collection_ids: Vec<String>,
     pub rejected: Vec<RejectedEditDto>,
+    pub position: Option<u32>,
 }
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
@@ -67,6 +68,7 @@ impl CredentialDto {
             .into_iter()
             .filter_map(|(group, code)| code.clone().map(|code| RejectedEditDto { group, code }))
             .collect(),
+            position: c.position,
         }
     }
 }

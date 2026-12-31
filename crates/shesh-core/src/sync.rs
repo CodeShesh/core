@@ -47,6 +47,8 @@ pub struct ServerCredential {
     pub revision: i64,
     #[serde(default)]
     pub client_reference: Option<String>,
+    #[serde(default)]
+    pub position: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -309,7 +311,54 @@ pub fn merge_pull(
         }
     }
 
+    follow_account_order(
+        data,
+        &account_order(
+            resp.credentials
+                .iter()
+                .map(|sc| (sc.id.as_str(), sc.position)),
+            &resp.withheld_ids,
+        ),
+    );
+
     stats
+}
+
+pub fn account_order<'a>(
+    readable: impl Iterator<Item = (&'a str, Option<u32>)>,
+    withheld_ids: &'a [String],
+) -> Vec<(&'a str, Option<u32>)> {
+    let mut order: Vec<(&str, Option<u32>)> = Vec::new();
+    let mut withheld = withheld_ids.iter().map(String::as_str);
+    let mut numbered = false;
+    for (id, position) in readable {
+        numbered |= position.is_some();
+        while position.is_some_and(|number| order.len() + 1 < number as usize) {
+            let Some(unreadable) = withheld.next() else {
+                break;
+            };
+            order.push((unreadable, Some(order.len() as u32 + 1)));
+        }
+        order.push((id, position));
+    }
+    for unreadable in withheld {
+        order.push((unreadable, numbered.then_some(order.len() as u32 + 1)));
+    }
+    order
+}
+
+fn follow_account_order(data: &mut VaultData, order: &[(&str, Option<u32>)]) {
+    let places: HashMap<&str, (usize, Option<u32>)> = order
+        .iter()
+        .enumerate()
+        .map(|(place, (id, number))| (*id, (place, *number)))
+        .collect();
+    let place_of = |c: &Credential| places.get(c.server_id.as_deref()?).copied();
+    for c in data.credentials.iter_mut() {
+        c.position = place_of(c).and_then(|(_, number)| number);
+    }
+    data.credentials
+        .sort_by_key(|c| place_of(c).map_or(usize::MAX, |(place, _)| place));
 }
 
 fn merge_known_credential(
@@ -371,6 +420,7 @@ fn server_copy(sc: &ServerCredential, mapped_folders: Vec<Uuid>, now: i64) -> Cr
         pending: PendingEdits::default(),
         create_attempt: None,
         rejected: Default::default(),
+        position: None,
     }
 }
 
@@ -1267,6 +1317,7 @@ mod tests {
             pending: PendingEdits::default(),
             create_attempt: None,
             rejected: Default::default(),
+            position: None,
         }
     }
 
@@ -1303,6 +1354,7 @@ mod tests {
             collection_ids: Vec::new(),
             revision: 0,
             client_reference: None,
+            position: None,
         }
     }
 
@@ -2070,6 +2122,7 @@ mod tests {
             pending: PendingEdits::default(),
             create_attempt: None,
             rejected: Default::default(),
+            position: None,
         });
         vault.remove_folder(fid).unwrap();
         assert_eq!(vault.list_credentials().len(), 1);
@@ -3031,6 +3084,102 @@ mod tests {
         assert_eq!(kept.server_id.as_deref(), Some(sid(1).as_str()));
         assert_eq!(kept.secret_base32, shared_secret());
         assert!(plan_credential_push(&data, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_pull_that_changes_only_the_order_moves_the_known_codes() {
+        let mut data = empty_data();
+        data.credentials = vec![
+            synced("First", 1, 1),
+            local_cred("Not uploaded", None, 100),
+            synced("Second", 2, 1),
+            synced("Third", 3, 1),
+        ];
+        let resp = pull_of(vec![
+            server_row(3, "Third", 1),
+            server_row(1, "First", 1),
+            server_row(2, "Second", 1),
+        ]);
+
+        let stats = merge_pull(&mut data, &resp, 500, 400);
+
+        assert_eq!(
+            labels_of(&data),
+            ["Third", "First", "Second", "Not uploaded"]
+        );
+        assert_eq!(stats, PullStats::default());
+    }
+
+    fn numbered_row(id: i64, position: Option<u32>) -> ServerCredential {
+        ServerCredential {
+            position,
+            ..server_row(id, &format!("Code {id}"), 1)
+        }
+    }
+
+    fn numbers_of(data: &VaultData) -> Vec<(&str, Option<u32>)> {
+        data.credentials
+            .iter()
+            .map(|c| (c.label.as_str(), c.position))
+            .collect()
+    }
+
+    #[test]
+    fn a_withheld_code_keeps_the_place_and_the_number_the_answer_leaves_free() {
+        let mut data = empty_data();
+        data.credentials = (1..=5)
+            .map(|id| synced(&format!("Code {id}"), id, 1))
+            .collect();
+        let resp = SyncPullResponse {
+            withheld_ids: vec![sid(5), sid(99), sid(1), sid(4)],
+            ..pull_of(vec![numbered_row(3, Some(2)), numbered_row(2, Some(5))])
+        };
+
+        merge_pull(&mut data, &resp, 500, 400);
+
+        assert_eq!(
+            numbers_of(&data),
+            [
+                ("Code 5", Some(1)),
+                ("Code 3", Some(2)),
+                ("Code 1", Some(4)),
+                ("Code 2", Some(5)),
+                ("Code 4", Some(6)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_without_numbers_sets_the_order_and_clears_the_stored_numbers() {
+        let mut data = empty_data();
+        data.credentials = (1..=3)
+            .map(|id| Credential {
+                position: Some(id as u32),
+                ..synced(&format!("Code {id}"), id, 1)
+            })
+            .collect();
+        data.credentials
+            .insert(0, local_cred("Not uploaded", None, 100));
+        let resp = SyncPullResponse {
+            withheld_ids: vec![sid(1)],
+            ..pull_of(vec![numbered_row(3, None), numbered_row(2, None)])
+        };
+
+        merge_pull(&mut data, &resp, 500, 400);
+
+        assert_eq!(
+            numbers_of(&data),
+            [
+                ("Code 3", None),
+                ("Code 2", None),
+                ("Code 1", None),
+                ("Not uploaded", None),
+            ]
+        );
+    }
+
+    fn labels_of(data: &VaultData) -> Vec<&str> {
+        data.credentials.iter().map(|c| c.label.as_str()).collect()
     }
 
     #[test]

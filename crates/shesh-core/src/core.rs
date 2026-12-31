@@ -488,6 +488,7 @@ impl Core {
                 pending: PendingEdits::default(),
                 create_attempt: None,
                 rejected: Default::default(),
+                position: None,
             };
             let id = vault.add_credential(cred);
             Ok((id.to_string(), true))
@@ -1144,6 +1145,7 @@ pub(crate) fn import_into_vault(
             pending: PendingEdits::default(),
             create_attempt: None,
             rejected: Default::default(),
+            position: None,
         };
         vault.add_credential(cred);
         imported += 1;
@@ -1201,6 +1203,7 @@ mod import_export_tests {
             pending: PendingEdits::default(),
             create_attempt: None,
             rejected: Default::default(),
+            position: None,
         }
     }
 
@@ -2454,6 +2457,7 @@ mod tests {
                 "label",
                 "logo",
                 "period",
+                "position",
                 "rejected",
                 "server_id",
                 "shared_by"
